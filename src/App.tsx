@@ -1,41 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { DrawStage } from './components/DrawStage';
-import { HomeView } from './components/HomeView';
-import { LobbyView } from './components/LobbyView';
+import { useCallback, useRef, useState } from 'react';
+import { ArenaStage } from './components/ArenaStage';
 import { RoomHeader } from './components/RoomHeader';
 import { Toast, type ToastData } from './components/Toast';
+import { WaitingArea } from './components/WaitingArea';
 import { saveNickname, useRoomSocket } from './hooks/useRoomSocket';
 import { useWechatAuth } from './hooks/useWechatAuth';
 import { getSavedMuteState, saveMuteState, unlockAudio } from './utils/soundFx';
 
-function getInitialRoomIdFromUrl(): string | null {
-  try {
-    const params = new URLSearchParams(window.location.search);
-    const code = params.get('room')?.trim().toUpperCase();
-    return code || null;
-  } catch {
-    return null;
-  }
-}
-
-function syncRoomUrl(roomId: string | null): void {
-  try {
-    const url = new URL(window.location.href);
-    if (roomId) {
-      url.searchParams.set('room', roomId);
-    } else {
-      url.searchParams.delete('room');
-    }
-    window.history.replaceState(null, '', url.toString());
-  } catch {
-    // 忽略 URL 更新异常
-  }
-}
-
 export function App() {
-  const [activeRoomId, setActiveRoomId] = useState<string | null>(() =>
-    getInitialRoomIdFromUrl()
-  );
   const [muted, setMuted] = useState<boolean>(() => getSavedMuteState());
   const [toast, setToast] = useState<ToastData | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -53,12 +25,8 @@ export function App() {
   }, []);
 
   const handleSocketError = useCallback(
-    (message: string, code?: string) => {
+    (message: string) => {
       showToast('error', message);
-      if (code === 'ROOM_NOT_FOUND') {
-        setActiveRoomId(null);
-        syncRoomUrl(null);
-      }
     },
     [showToast]
   );
@@ -69,18 +37,9 @@ export function App() {
     connectionStatus,
     serverTimeOffset,
     sendMessage,
-    clearRoom,
   } = useRoomSocket({
-    activeRoomId,
     onError: handleSocketError,
   });
-
-  useEffect(() => {
-    if (room && room.roomId !== activeRoomId) {
-      setActiveRoomId(room.roomId);
-      syncRoomUrl(room.roomId);
-    }
-  }, [room, activeRoomId]);
 
   const handleToggleMute = () => {
     const next = !muted;
@@ -94,37 +53,11 @@ export function App() {
     }
   };
 
-  const handleCreateRoom = (name: string) => {
-    unlockAudio();
-    saveNickname(name);
-    sendMessage({
-      type: 'CREATE_ROOM',
-      clientId,
-      name,
-      avatar: wxUser?.avatar,
-    });
-  };
-
-  const handleJoinRoomByCode = (code: string) => {
-    unlockAudio();
-    const normalized = code.trim().toUpperCase();
-    setActiveRoomId(normalized);
-    syncRoomUrl(normalized);
-  };
-
-  const handleExitView = () => {
-    setActiveRoomId(null);
-    clearRoom();
-    syncRoomUrl(null);
-  };
-
   const handleJoinSeat = (name: string) => {
-    if (!room) return;
     unlockAudio();
     saveNickname(name);
     sendMessage({
       type: 'JOIN_SEAT',
-      roomId: room.roomId,
       clientId,
       name,
       avatar: wxUser?.avatar,
@@ -132,47 +65,40 @@ export function App() {
   };
 
   const handleLeaveSeat = () => {
-    if (!room) return;
-    sendMessage({ type: 'LEAVE_SEAT', roomId: room.roomId, clientId });
+    sendMessage({ type: 'LEAVE_SEAT', clientId });
   };
 
   const handleAddProxyPlayer = (name: string) => {
-    if (!room) return;
     unlockAudio();
-    sendMessage({ type: 'ADD_PROXY_PLAYER', roomId: room.roomId, clientId, name });
+    sendMessage({ type: 'ADD_PROXY_PLAYER', clientId, name });
   };
 
   const handleKickPlayer = (playerId: string) => {
-    if (!room) return;
-    sendMessage({ type: 'KICK_PLAYER', roomId: room.roomId, clientId, playerId });
+    sendMessage({ type: 'KICK_PLAYER', clientId, playerId });
   };
 
   const handleTransferHost = (targetClientId: string) => {
-    if (!room) return;
-    sendMessage({ type: 'TRANSFER_HOST', roomId: room.roomId, clientId, targetClientId });
-    showToast('success', '已移交房主权限');
+    sendMessage({ type: 'TRANSFER_HOST', clientId, targetClientId });
+    showToast('success', '已转让房主权限');
   };
 
   const handleStartDraw = () => {
-    if (!room) return;
     unlockAudio();
-    sendMessage({ type: 'START_DRAW', roomId: room.roomId, clientId });
+    sendMessage({ type: 'START_DRAW', clientId });
   };
 
-  const handleReroll = () => {
-    if (!room) return;
+  const handleRerollDraw = () => {
     unlockAudio();
-    sendMessage({ type: 'REROLL_DRAW', roomId: room.roomId, clientId });
+    sendMessage({ type: 'REROLL_DRAW', clientId });
   };
 
   const handleBackToLobby = () => {
-    if (!room) return;
-    sendMessage({ type: 'BACK_TO_LOBBY', roomId: room.roomId, clientId });
+    sendMessage({ type: 'BACK_TO_LOBBY', clientId });
   };
 
   const handleCopyInvite = (success: boolean) => {
     if (success) {
-      showToast('success', '邀请链接已复制，快发到微信群召集召唤师');
+      showToast('success', '组队链接已复制，快发到微信群召集召唤师');
     } else {
       showToast('error', '复制失败，请长按浏览器地址栏复制链接');
     }
@@ -190,35 +116,14 @@ export function App() {
     <div className="arena-bg min-h-dvh text-slate-100">
       <Toast toast={toast} />
 
-      {!room && !activeRoomId && (
-        <HomeView
-          connected={connectionStatus === 'connected'}
-          wxUser={wxUser}
-          wechatEnabled={wechatEnabled}
-          onStartWechatAuth={startWechatAuth}
-          onCreateRoom={handleCreateRoom}
-          onJoinRoomByCode={handleJoinRoomByCode}
-        />
-      )}
-
-      {!room && activeRoomId && (
+      {!room ? (
         <div className="mx-auto flex min-h-dvh max-w-md flex-col items-center justify-center gap-3 px-4 text-center">
           <div className="h-10 w-10 animate-spin rounded-full border-2 border-amber-400/30 border-t-amber-300" />
           <p className="text-sm font-bold text-amber-200">
-            正在进入王者峡谷房间{' '}
-            <span className="font-mono tracking-widest">{activeRoomId}</span>...
+            正在连接王者 5V5 组队大厅...
           </p>
-          <button
-            type="button"
-            onClick={handleExitView}
-            className="kpl-cut-sm mt-2 border border-slate-700 bg-slate-900 px-4 py-2 text-xs text-slate-300"
-          >
-            返回首页
-          </button>
         </div>
-      )}
-
-      {room && (
+      ) : (
         <>
           <RoomHeader
             room={room}
@@ -226,34 +131,31 @@ export function App() {
             muted={muted}
             onToggleMute={handleToggleMute}
             onCopyInvite={handleCopyInvite}
-            onExitView={handleExitView}
           />
 
-          {room.status === 'lobby' ? (
-            <LobbyView
-              room={room}
-              clientId={clientId}
-              wxUser={wxUser}
-              wechatEnabled={wechatEnabled}
-              onStartWechatAuth={startWechatAuth}
-              onJoinSeat={handleJoinSeat}
-              onLeaveSeat={handleLeaveSeat}
-              onAddProxyPlayer={handleAddProxyPlayer}
-              onKickPlayer={handleKickPlayer}
-              onTransferHost={handleTransferHost}
-              onStartDraw={handleStartDraw}
-            />
-          ) : (
-            <DrawStage
-              room={room}
-              clientId={clientId}
-              serverTimeOffset={serverTimeOffset}
-              muted={muted}
-              onReroll={handleReroll}
-              onBackToLobby={handleBackToLobby}
-              onCopyReport={handleCopyReport}
-            />
-          )}
+          <ArenaStage
+            room={room}
+            clientId={clientId}
+            serverTimeOffset={serverTimeOffset}
+            muted={muted}
+            onCopyReport={handleCopyReport}
+          />
+
+          <WaitingArea
+            room={room}
+            clientId={clientId}
+            wxUser={wxUser}
+            wechatEnabled={wechatEnabled}
+            onStartWechatAuth={startWechatAuth}
+            onJoinSeat={handleJoinSeat}
+            onLeaveSeat={handleLeaveSeat}
+            onAddProxyPlayer={handleAddProxyPlayer}
+            onKickPlayer={handleKickPlayer}
+            onTransferHost={handleTransferHost}
+            onStartDraw={handleStartDraw}
+            onRerollDraw={handleRerollDraw}
+            onBackToLobby={handleBackToLobby}
+          />
         </>
       )}
     </div>

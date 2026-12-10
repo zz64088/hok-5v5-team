@@ -35,16 +35,15 @@ export interface RoomState {
 }
 
 export type ClientMessage =
-  | { type: 'CREATE_ROOM'; clientId: string; name: string; avatar?: string }
-  | { type: 'JOIN_ROOM'; roomId: string; clientId: string }
-  | { type: 'JOIN_SEAT'; roomId: string; clientId: string; name: string; avatar?: string }
-  | { type: 'LEAVE_SEAT'; roomId: string; clientId: string }
-  | { type: 'ADD_PROXY_PLAYER'; roomId: string; clientId: string; name: string; avatar?: string }
-  | { type: 'KICK_PLAYER'; roomId: string; clientId: string; playerId: string }
-  | { type: 'TRANSFER_HOST'; roomId: string; clientId: string; targetClientId: string }
-  | { type: 'START_DRAW'; roomId: string; clientId: string }
-  | { type: 'REROLL_DRAW'; roomId: string; clientId: string }
-  | { type: 'BACK_TO_LOBBY'; roomId: string; clientId: string }
+  | { type: 'JOIN_ROOM'; clientId: string }
+  | { type: 'JOIN_SEAT'; clientId: string; name: string; avatar?: string }
+  | { type: 'LEAVE_SEAT'; clientId: string }
+  | { type: 'ADD_PROXY_PLAYER'; clientId: string; name: string; avatar?: string }
+  | { type: 'KICK_PLAYER'; clientId: string; playerId: string }
+  | { type: 'TRANSFER_HOST'; clientId: string; targetClientId: string }
+  | { type: 'START_DRAW'; clientId: string }
+  | { type: 'REROLL_DRAW'; clientId: string }
+  | { type: 'BACK_TO_LOBBY'; clientId: string }
   | { type: 'PING' };
 
 export type ServerMessage =

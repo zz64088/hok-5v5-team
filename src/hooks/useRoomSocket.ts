@@ -42,11 +42,10 @@ export function saveNickname(name: string): void {
 export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting';
 
 interface UseRoomSocketOptions {
-  activeRoomId: string | null;
   onError: (message: string, code?: string) => void;
 }
 
-export function useRoomSocket({ activeRoomId, onError }: UseRoomSocketOptions) {
+export function useRoomSocket({ onError }: UseRoomSocketOptions) {
   const [clientId] = useState<string>(() => getOrCreateClientId());
   const [room, setRoom] = useState<RoomState | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('connecting');
@@ -54,14 +53,12 @@ export function useRoomSocket({ activeRoomId, onError }: UseRoomSocketOptions) {
 
   const wsRef = useRef<WebSocket | null>(null);
   const pendingMessagesRef = useRef<ClientMessage[]>([]);
-  const activeRoomIdRef = useRef<string | null>(activeRoomId);
   const onErrorRef = useRef(onError);
   const reconnectAttemptRef = useRef<number>(0);
   const reconnectTimerRef = useRef<number | null>(null);
   const pingTimerRef = useRef<number | null>(null);
   const unmountedRef = useRef<boolean>(false);
 
-  activeRoomIdRef.current = activeRoomId;
   onErrorRef.current = onError;
 
   const sendMessage = useCallback((msg: ClientMessage) => {
@@ -94,15 +91,12 @@ export function useRoomSocket({ activeRoomId, onError }: UseRoomSocketOptions) {
       reconnectAttemptRef.current = 0;
       setConnectionStatus('connected');
 
-      if (activeRoomIdRef.current) {
-        ws.send(
-          JSON.stringify({
-            type: 'JOIN_ROOM',
-            roomId: activeRoomIdRef.current,
-            clientId,
-          } satisfies ClientMessage)
-        );
-      }
+      ws.send(
+        JSON.stringify({
+          type: 'JOIN_ROOM',
+          clientId,
+        } satisfies ClientMessage)
+      );
 
       if (pendingMessagesRef.current.length > 0) {
         const queued = [...pendingMessagesRef.current];
@@ -174,11 +168,10 @@ export function useRoomSocket({ activeRoomId, onError }: UseRoomSocketOptions) {
         if (!ws || ws.readyState === WebSocket.CLOSED) {
           reconnectAttemptRef.current = 0;
           connect();
-        } else if (ws.readyState === WebSocket.OPEN && activeRoomIdRef.current) {
+        } else if (ws.readyState === WebSocket.OPEN) {
           ws.send(
             JSON.stringify({
               type: 'JOIN_ROOM',
-              roomId: activeRoomIdRef.current,
               clientId,
             } satisfies ClientMessage)
           );
@@ -197,20 +190,11 @@ export function useRoomSocket({ activeRoomId, onError }: UseRoomSocketOptions) {
     };
   }, [clientId, connect]);
 
-  useEffect(() => {
-    if (!activeRoomId) {
-      setRoom(null);
-      return;
-    }
-    sendMessage({ type: 'JOIN_ROOM', roomId: activeRoomId, clientId });
-  }, [activeRoomId, clientId, sendMessage]);
-
   return {
     clientId,
     room,
     connectionStatus,
     serverTimeOffset,
     sendMessage,
-    clearRoom: () => setRoom(null),
   };
 }

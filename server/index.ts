@@ -48,35 +48,32 @@ wss.on('connection', (ws) => {
       case 'PING':
         ws.send(JSON.stringify({ type: 'PONG', serverTime: Date.now() }));
         break;
-      case 'CREATE_ROOM':
-        roomManager.createRoom(msg.clientId, msg.name, ws, msg.avatar);
-        break;
       case 'JOIN_ROOM':
-        roomManager.joinRoom(msg.roomId, msg.clientId, ws);
+        roomManager.joinRoom(msg.clientId, ws);
         break;
       case 'JOIN_SEAT':
-        roomManager.joinSeat(msg.roomId, msg.clientId, msg.name, ws, msg.avatar);
+        roomManager.joinSeat(msg.clientId, msg.name, ws, msg.avatar);
         break;
       case 'LEAVE_SEAT':
-        roomManager.leaveSeat(msg.roomId, msg.clientId, ws);
+        roomManager.leaveSeat(msg.clientId, ws);
         break;
       case 'ADD_PROXY_PLAYER':
-        roomManager.addProxyPlayer(msg.roomId, msg.clientId, msg.name, ws, msg.avatar);
+        roomManager.addProxyPlayer(msg.clientId, msg.name, ws, msg.avatar);
         break;
       case 'KICK_PLAYER':
-        roomManager.kickPlayer(msg.roomId, msg.clientId, msg.playerId, ws);
+        roomManager.kickPlayer(msg.clientId, msg.playerId, ws);
         break;
       case 'TRANSFER_HOST':
-        roomManager.transferHost(msg.roomId, msg.clientId, msg.targetClientId, ws);
+        roomManager.transferHost(msg.clientId, msg.targetClientId, ws);
         break;
       case 'START_DRAW':
-        roomManager.startDraw(msg.roomId, msg.clientId, ws);
+        roomManager.startDraw(msg.clientId, ws);
         break;
       case 'REROLL_DRAW':
-        roomManager.rerollDraw(msg.roomId, msg.clientId, ws);
+        roomManager.rerollDraw(msg.clientId, ws);
         break;
       case 'BACK_TO_LOBBY':
-        roomManager.backToLobby(msg.roomId, msg.clientId, ws);
+        roomManager.backToLobby(msg.clientId, ws);
         break;
       default:
         ws.send(JSON.stringify({ type: 'ERROR', message: '不支持的操作类型' }));
