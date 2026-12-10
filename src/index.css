@@ -1,0 +1,202 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body {
+    background-color: #060a13;
+    color: #f1f5f9;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", sans-serif;
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior-y: contain;
+  }
+}
+
+/* KPL 峡谷舞台光束与菱格纹理背景 */
+.arena-bg {
+  position: relative;
+  background-color: #060a13;
+  background-image:
+    radial-gradient(ellipse 85% 42% at 50% -8%, rgba(230, 190, 83, 0.2), transparent 68%),
+    linear-gradient(125deg, rgba(14, 165, 233, 0.13) 0%, transparent 42%),
+    linear-gradient(235deg, rgba(244, 63, 94, 0.13) 0%, transparent 42%),
+    repeating-linear-gradient(
+      60deg,
+      rgba(212, 175, 55, 0.028) 0px,
+      rgba(212, 175, 55, 0.028) 1px,
+      transparent 1px,
+      transparent 28px
+    ),
+    repeating-linear-gradient(
+      -60deg,
+      rgba(56, 189, 248, 0.022) 0px,
+      rgba(56, 189, 248, 0.022) 1px,
+      transparent 1px,
+      transparent 28px
+    );
+}
+
+/* KPL 斜切战甲边框 */
+.kpl-cut {
+  clip-path: polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px);
+}
+
+.kpl-cut-sm {
+  clip-path: polygon(7px 0, 100% 0, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0 100%, 0 7px);
+}
+
+.kpl-gold-text {
+  background: linear-gradient(180deg, #fff6cf 0%, #f0c95c 52%, #b9891f 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.gold-border-glow {
+  border-color: rgba(230, 190, 83, 0.45);
+  box-shadow:
+    0 0 28px rgba(212, 175, 55, 0.14),
+    inset 0 1px 0 rgba(255, 240, 184, 0.22);
+}
+
+.gold-cta {
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(135deg, #fff0b8 0%, #e6be53 45%, #b8871c 100%);
+  color: #160f02;
+  box-shadow:
+    0 8px 26px rgba(212, 175, 55, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.6);
+}
+
+.gold-cta:active {
+  transform: scale(0.985);
+}
+
+/* KPL 扫光动效 */
+@keyframes kplSweep {
+  0% {
+    transform: translateX(-140%) skewX(-22deg);
+  }
+  100% {
+    transform: translateX(260%) skewX(-22deg);
+  }
+}
+
+.kpl-sweep {
+  position: relative;
+  overflow: hidden;
+}
+
+.kpl-sweep::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 244, 196, 0.34) 50%,
+    transparent 100%
+  );
+  pointer-events: none;
+  animation: kplSweep 2.4s ease-in-out infinite;
+}
+
+/* KPL 卡牌锁入撞击动画 */
+@keyframes kplCardLock {
+  0% {
+    opacity: 0;
+    transform: perspective(650px) rotateX(68deg) scale(0.8) translateY(14px);
+    box-shadow: 0 0 24px rgba(245, 215, 127, 0.85);
+  }
+  58% {
+    opacity: 1;
+    transform: perspective(650px) rotateX(-6deg) scale(1.045) translateY(0);
+    box-shadow: 0 0 18px rgba(245, 215, 127, 0.55);
+  }
+  100% {
+    opacity: 1;
+    transform: perspective(650px) rotateX(0deg) scale(1) translateY(0);
+    box-shadow: none;
+  }
+}
+
+.animate-kpl-lock {
+  animation: kplCardLock 0.48s cubic-bezier(0.19, 1, 0.22, 1) forwards;
+}
+
+/* VS 冲击波扩散 */
+@keyframes kplShockwave {
+  0% {
+    opacity: 0.9;
+    transform: scale(0.75);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.95);
+  }
+}
+
+.animate-kpl-shockwave {
+  animation: kplShockwave 1.5s ease-out infinite;
+}
+
+@keyframes kplBeamPulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+
+.animate-kpl-beam {
+  animation: kplBeamPulse 3s ease-in-out infinite;
+}
+
+@keyframes spinSlow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-spin-slow {
+  animation: spinSlow 3.2s linear infinite;
+}
+
+@keyframes spinReverse {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+.animate-spin-reverse {
+  animation: spinReverse 2.1s linear infinite;
+}
+
+@keyframes vsPulse {
+  0%,
+  100% {
+    transform: scale(1);
+    filter: drop-shadow(0 0 12px rgba(245, 215, 127, 0.55));
+  }
+  50% {
+    transform: scale(1.08);
+    filter: drop-shadow(0 0 24px rgba(245, 215, 127, 0.95));
+  }
+}
+
+.animate-vs-pulse {
+  animation: vsPulse 1.6s ease-in-out infinite;
+}
+
+.safe-bottom {
+  padding-bottom: max(1rem, env(safe-area-inset-bottom));
+}
