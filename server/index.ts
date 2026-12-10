@@ -18,7 +18,11 @@ app.set('trust proxy', 1);
 app.disable('x-powered-by');
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, time: Date.now() });
+  res.json({
+    ok: true,
+    time: Date.now(),
+    ...roomManager.getHealthInfo(),
+  });
 });
 
 mountWechatAuth(app);
@@ -101,7 +105,45 @@ wss.on('connection', (ws) => {
   });
 });
 
-const PORT = Number(process.env.PORT || 3000);
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`王者5v5内战服务已启动: http://localhost:${PORT}`);
+let shuttingDown = false;
+async function gracefulShutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[Server] 收到 ${signal} 信号，正在刷新持久化队列并关闭服务...`);
+
+  const forceExitTimer = setTimeout(() => {
+    process.exit(0);
+  }, 3000);
+  forceExitTimer.unref();
+
+  try {
+    await roomManager.flushPersistence();
+  } catch {
+    // ignore flush error during shutdown
+  }
+
+  wss.close(() => {
+    server.close(() => {
+      process.exit(0);
+    });
+  });
+}
+
+process.on('SIGTERM', () => {
+  void gracefulShutdown('SIGTERM');
 });
+process.on('SIGINT', () => {
+  void gracefulShutdown('SIGINT');
+});
+
+const PORT = Number(process.env.PORT || 3000);
+async function bootstrap(): Promise<void> {
+  await roomManager.init();
+  const health = roomManager.getHealthInfo();
+  server.listen(PORT, '0.0.0.0', () => {
+    const modeLabel = health.storage === 'upstash' ? 'Upstash Redis 持久化' : '纯内存模式';
+    console.log(`王者5v5内战服务已启动: http://localhost:${PORT} (${modeLabel})`);
+  });
+}
+
+void bootstrap();

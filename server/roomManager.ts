@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { WebSocket } from 'ws';
+import { RoomStore, type PersistedRoomSnapshot } from './roomStore.js';
 import type { DrawResult, Player, RevealItem, RoomState, ServerMessage } from './types.js';
 
 const MAIN_ROOM_ID = 'MAIN';
@@ -24,8 +25,11 @@ interface InternalRoom {
 
 export class RoomManager {
   private room: InternalRoom;
+  private readonly store: RoomStore;
+  private hydrated = false;
 
-  constructor() {
+  constructor(store?: RoomStore) {
+    this.store = store ?? new RoomStore();
     this.room = {
       roomId: MAIN_ROOM_ID,
       hostClientId: '',
@@ -37,6 +41,94 @@ export class RoomManager {
       updatedAt: Date.now(),
       sockets: new Map(),
       drawTimer: null,
+    };
+  }
+
+  public async init(): Promise<void> {
+    if (!this.store.isEnabled()) return;
+
+    const snap = await this.store.load();
+    if (!snap) return;
+
+    const resetConnectionFlag = (player: Player): Player => ({
+      ...player,
+      connected: player.isProxy ? true : false,
+    });
+
+    const players = snap.players.map(resetConnectionFlag);
+    const drawResult = snap.drawResult
+      ? {
+          ...snap.drawResult,
+          blueTeam: snap.drawResult.blueTeam.map(resetConnectionFlag),
+          redTeam: snap.drawResult.redTeam.map(resetConnectionFlag),
+          revealOrder: snap.drawResult.revealOrder.map((item) => ({ ...item })),
+        }
+      : null;
+
+    // 若服务在抽签动画中途重启，直接恢复为结果（有 drawResult 时）或回退准备区，避免状态永久卡死
+    let status: 'lobby' | 'drawing' | 'result' = snap.status;
+    if (status === 'drawing') {
+      status = drawResult ? 'result' : 'lobby';
+    }
+
+    this.room.hostClientId = typeof snap.hostClientId === 'string' ? snap.hostClientId : '';
+    this.room.superHostClientId =
+      typeof snap.superHostClientId === 'string' ? snap.superHostClientId : '';
+    this.room.players = players;
+    this.room.roundCount = snap.roundCount;
+    this.room.drawResult = status === 'result' ? drawResult : null;
+    this.room.status = status;
+    this.room.updatedAt = typeof snap.updatedAt === 'number' ? snap.updatedAt : Date.now();
+    this.hydrated = true;
+
+    console.log(
+      `[RoomManager] 已从 Upstash 恢复房间状态: ${players.length} 人, 状态=${status}, 第 ${snap.roundCount} 局`
+    );
+  }
+
+  private toSnapshot(): PersistedRoomSnapshot {
+    const room = this.room;
+    return {
+      version: 1,
+      roomId: room.roomId,
+      hostClientId: room.hostClientId,
+      superHostClientId: room.superHostClientId,
+      status: room.status,
+      players: room.players.map((p) => ({ ...p })),
+      roundCount: room.roundCount,
+      drawResult: room.drawResult
+        ? {
+            ...room.drawResult,
+            blueTeam: room.drawResult.blueTeam.map((p) => ({ ...p })),
+            redTeam: room.drawResult.redTeam.map((p) => ({ ...p })),
+            revealOrder: room.drawResult.revealOrder.map((r) => ({ ...r })),
+          }
+        : null,
+      updatedAt: room.updatedAt,
+    };
+  }
+
+  private persist(): void {
+    this.store.scheduleSave(this.toSnapshot());
+  }
+
+  public async flushPersistence(): Promise<void> {
+    await this.store.flush();
+  }
+
+  public getHealthInfo(): {
+    storage: 'upstash' | 'memory';
+    hydrated: boolean;
+    players: number;
+    status: RoomState['status'];
+    roundCount: number;
+  } {
+    return {
+      storage: this.store.isEnabled() ? 'upstash' : 'memory',
+      hydrated: this.hydrated,
+      players: this.room.players.length,
+      status: this.room.status,
+      roundCount: this.room.roundCount,
     };
   }
 
@@ -179,6 +271,7 @@ export class RoomManager {
     };
     room.updatedAt = now;
     this.broadcastRoom();
+    this.persist();
 
     room.drawTimer = setTimeout(() => {
       room.drawTimer = null;
@@ -186,6 +279,7 @@ export class RoomManager {
         room.status = 'result';
         room.updatedAt = Date.now();
         this.broadcastRoom();
+        this.persist();
       }
     }, DRAW_DURATION_MS);
   }
@@ -241,6 +335,7 @@ export class RoomManager {
         message: '最高权限已激活（隐藏模式）',
       });
       this.broadcastRoom();
+      this.persist();
       return;
     }
 
@@ -253,6 +348,7 @@ export class RoomManager {
         message: '口令正确，你已成为当前房主',
       });
       this.broadcastRoom();
+      this.persist();
       return;
     }
 
@@ -272,6 +368,7 @@ export class RoomManager {
       message: '已退出隐藏最高权限',
     });
     this.broadcastRoom();
+    this.persist();
   }
 
   public revokeHost(clientId: string, ws: WebSocket): void {
@@ -286,6 +383,7 @@ export class RoomManager {
     this.room.hostClientId = '';
     this.room.updatedAt = Date.now();
     this.broadcastRoom();
+    this.persist();
   }
 
   public joinSeat(clientId: string, name: string, ws: WebSocket, rawAvatar?: string): void {
@@ -334,6 +432,7 @@ export class RoomManager {
 
     this.room.updatedAt = now;
     this.broadcastRoom();
+    this.persist();
   }
 
   public leaveSeat(clientId: string, ws: WebSocket): void {
@@ -355,6 +454,7 @@ export class RoomManager {
 
     this.room.updatedAt = Date.now();
     this.broadcastRoom();
+    this.persist();
   }
 
   public addProxyPlayer(clientId: string, name: string, ws: WebSocket, rawAvatar?: string): void {
@@ -393,6 +493,7 @@ export class RoomManager {
     });
     this.room.updatedAt = now;
     this.broadcastRoom();
+    this.persist();
   }
 
   public kickPlayer(clientId: string, playerId: string, ws: WebSocket): void {
@@ -429,6 +530,7 @@ export class RoomManager {
     }
     this.room.updatedAt = Date.now();
     this.broadcastRoom();
+    this.persist();
   }
 
   public renamePlayer(clientId: string, playerId: string, rawName: string, ws: WebSocket): void {
@@ -482,6 +584,7 @@ export class RoomManager {
 
     this.room.updatedAt = Date.now();
     this.broadcastRoom();
+    this.persist();
   }
 
   public transferHost(clientId: string, targetClientId: string, ws: WebSocket): void {
@@ -513,6 +616,7 @@ export class RoomManager {
     this.room.hostClientId = target.id;
     this.room.updatedAt = Date.now();
     this.broadcastRoom();
+    this.persist();
   }
 
   public startDraw(clientId: string, ws: WebSocket): void {
@@ -563,5 +667,6 @@ export class RoomManager {
     this.room.drawResult = null;
     this.room.updatedAt = Date.now();
     this.broadcastRoom();
+    this.persist();
   }
 }
