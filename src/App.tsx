@@ -1,5 +1,6 @@
 import { useCallback, useRef, useState } from 'react';
 import { ArenaStage } from './components/ArenaStage';
+import { HostPasswordModal } from './components/HostPasswordModal';
 import { RoomHeader } from './components/RoomHeader';
 import { Toast, type ToastData } from './components/Toast';
 import { WaitingArea } from './components/WaitingArea';
@@ -9,6 +10,7 @@ import { getSavedMuteState, saveMuteState, unlockAudio } from './utils/soundFx';
 
 export function App() {
   const [muted, setMuted] = useState<boolean>(() => getSavedMuteState());
+  const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
   const [toast, setToast] = useState<ToastData | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -31,14 +33,24 @@ export function App() {
     [showToast]
   );
 
+  const handleAuthResult = useCallback(
+    (_role: 'host' | 'super_host' | 'none', message: string) => {
+      setAuthModalOpen(false);
+      showToast('success', message);
+    },
+    [showToast]
+  );
+
   const {
     clientId,
     room,
+    isSuperHost,
     connectionStatus,
     serverTimeOffset,
     sendMessage,
   } = useRoomSocket({
     onError: handleSocketError,
+    onAuthResult: handleAuthResult,
   });
 
   const handleToggleMute = () => {
@@ -77,9 +89,26 @@ export function App() {
     sendMessage({ type: 'KICK_PLAYER', clientId, playerId });
   };
 
+  const handleRenamePlayer = (playerId: string, name: string) => {
+    sendMessage({ type: 'RENAME_PLAYER', clientId, playerId, name });
+  };
+
   const handleTransferHost = (targetClientId: string) => {
     sendMessage({ type: 'TRANSFER_HOST', clientId, targetClientId });
-    showToast('success', '已转让房主权限');
+    showToast('success', '已更新页面房主');
+  };
+
+  const handleRevokeHost = () => {
+    sendMessage({ type: 'REVOKE_HOST', clientId });
+    showToast('success', '已撤掉当前页面房主');
+  };
+
+  const handleSubmitPassword = (password: string) => {
+    sendMessage({ type: 'AUTH_HOST_PASSWORD', clientId, password });
+  };
+
+  const handleClearSuperHost = () => {
+    sendMessage({ type: 'CLEAR_SUPER_HOST', clientId });
   };
 
   const handleStartDraw = () => {
@@ -116,6 +145,14 @@ export function App() {
     <div className="arena-bg min-h-dvh text-slate-100">
       <Toast toast={toast} />
 
+      <HostPasswordModal
+        open={authModalOpen}
+        isSuperHost={isSuperHost}
+        onClose={() => setAuthModalOpen(false)}
+        onSubmitPassword={handleSubmitPassword}
+        onClearSuperHost={handleClearSuperHost}
+      />
+
       {!room ? (
         <div className="mx-auto flex min-h-dvh max-w-md flex-col items-center justify-center gap-3 px-4 text-center">
           <div className="h-10 w-10 animate-spin rounded-full border-2 border-amber-400/30 border-t-amber-300" />
@@ -129,7 +166,9 @@ export function App() {
             room={room}
             connectionStatus={connectionStatus}
             muted={muted}
+            isSuperHost={isSuperHost}
             onToggleMute={handleToggleMute}
+            onOpenHostAuth={() => setAuthModalOpen(true)}
             onCopyInvite={handleCopyInvite}
           />
 
@@ -144,6 +183,7 @@ export function App() {
           <WaitingArea
             room={room}
             clientId={clientId}
+            isSuperHost={isSuperHost}
             wxUser={wxUser}
             wechatEnabled={wechatEnabled}
             onStartWechatAuth={startWechatAuth}
@@ -151,7 +191,9 @@ export function App() {
             onLeaveSeat={handleLeaveSeat}
             onAddProxyPlayer={handleAddProxyPlayer}
             onKickPlayer={handleKickPlayer}
+            onRenamePlayer={handleRenamePlayer}
             onTransferHost={handleTransferHost}
+            onRevokeHost={handleRevokeHost}
             onStartDraw={handleStartDraw}
             onRerollDraw={handleRerollDraw}
             onBackToLobby={handleBackToLobby}

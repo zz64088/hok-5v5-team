@@ -63,6 +63,9 @@ wss.on('connection', (ws) => {
       case 'KICK_PLAYER':
         roomManager.kickPlayer(msg.clientId, msg.playerId, ws);
         break;
+      case 'RENAME_PLAYER':
+        roomManager.renamePlayer(msg.clientId, msg.playerId, msg.name, ws);
+        break;
       case 'TRANSFER_HOST':
         roomManager.transferHost(msg.clientId, msg.targetClientId, ws);
         break;
@@ -74,6 +77,15 @@ wss.on('connection', (ws) => {
         break;
       case 'BACK_TO_LOBBY':
         roomManager.backToLobby(msg.clientId, ws);
+        break;
+      case 'AUTH_HOST_PASSWORD':
+        roomManager.authHostPassword(msg.clientId, msg.password, ws);
+        break;
+      case 'CLEAR_SUPER_HOST':
+        roomManager.clearSuperHost(msg.clientId, ws);
+        break;
+      case 'REVOKE_HOST':
+        roomManager.revokeHost(msg.clientId, ws);
         break;
       default:
         ws.send(JSON.stringify({ type: 'ERROR', message: '不支持的操作类型' }));

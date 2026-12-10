@@ -43,23 +43,27 @@ export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting';
 
 interface UseRoomSocketOptions {
   onError: (message: string, code?: string) => void;
+  onAuthResult?: (role: 'host' | 'super_host' | 'none', message: string) => void;
 }
 
-export function useRoomSocket({ onError }: UseRoomSocketOptions) {
+export function useRoomSocket({ onError, onAuthResult }: UseRoomSocketOptions) {
   const [clientId] = useState<string>(() => getOrCreateClientId());
   const [room, setRoom] = useState<RoomState | null>(null);
+  const [isSuperHost, setIsSuperHost] = useState<boolean>(false);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('connecting');
   const [serverTimeOffset, setServerTimeOffset] = useState<number>(0);
 
   const wsRef = useRef<WebSocket | null>(null);
   const pendingMessagesRef = useRef<ClientMessage[]>([]);
   const onErrorRef = useRef(onError);
+  const onAuthResultRef = useRef(onAuthResult);
   const reconnectAttemptRef = useRef<number>(0);
   const reconnectTimerRef = useRef<number | null>(null);
   const pingTimerRef = useRef<number | null>(null);
   const unmountedRef = useRef<boolean>(false);
 
   onErrorRef.current = onError;
+  onAuthResultRef.current = onAuthResult;
 
   const sendMessage = useCallback((msg: ClientMessage) => {
     const ws = wsRef.current;
@@ -127,6 +131,9 @@ export function useRoomSocket({ onError }: UseRoomSocketOptions) {
       if (data.type === 'ROOM_STATE') {
         setServerTimeOffset(data.serverTime - Date.now());
         setRoom(data.room);
+        setIsSuperHost(Boolean(data.isSuperHost));
+      } else if (data.type === 'AUTH_RESULT') {
+        onAuthResultRef.current?.(data.role, data.message);
       } else if (data.type === 'PONG') {
         setServerTimeOffset(data.serverTime - Date.now());
       } else if (data.type === 'ERROR') {
@@ -193,6 +200,7 @@ export function useRoomSocket({ onError }: UseRoomSocketOptions) {
   return {
     clientId,
     room,
+    isSuperHost,
     connectionStatus,
     serverTimeOffset,
     sendMessage,

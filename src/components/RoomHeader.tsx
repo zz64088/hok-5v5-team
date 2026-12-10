@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Link2, Radio, Users, Volume2, VolumeX } from 'lucide-react';
+import { Check, KeyRound, Link2, Radio, Users, Volume2, VolumeX } from 'lucide-react';
 import type { ConnectionStatus } from '../hooks/useRoomSocket';
 import type { RoomState } from '../types';
 import { KplHonorCrest } from './KplCrest';
@@ -8,7 +8,9 @@ interface RoomHeaderProps {
   room: RoomState;
   connectionStatus: ConnectionStatus;
   muted: boolean;
+  isSuperHost: boolean;
   onToggleMute: () => void;
+  onOpenHostAuth: () => void;
   onCopyInvite: (success: boolean) => void;
 }
 
@@ -16,7 +18,9 @@ export function RoomHeader({
   room,
   connectionStatus,
   muted,
+  isSuperHost,
   onToggleMute,
+  onOpenHostAuth,
   onCopyInvite,
 }: RoomHeaderProps) {
   const [copied, setCopied] = useState(false);
@@ -102,6 +106,22 @@ export function RoomHeader({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onOpenHostAuth}
+            title="房主口令"
+            className={`kpl-cut-sm relative flex h-8 w-8 items-center justify-center border bg-slate-900/90 transition active:scale-95 ${
+              isSuperHost
+                ? 'border-emerald-400/60 text-emerald-300'
+                : 'border-slate-700/90 text-slate-300 hover:border-amber-400/50 hover:text-amber-200'
+            }`}
+          >
+            <KeyRound className="h-3.5 w-3.5" />
+            {isSuperHost && (
+              <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]" />
+            )}
+          </button>
+
           <button
             type="button"
             onClick={onToggleMute}

@@ -4,11 +4,14 @@ import {
   Crown,
   Eye,
   LogOut,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
+  ShieldAlert,
   Sparkles,
   Swords,
+  UserMinus,
   UserPlus,
   Users,
   X,
@@ -21,6 +24,7 @@ import { PlayerAvatar } from './PlayerAvatar';
 interface WaitingAreaProps {
   room: RoomState;
   clientId: string;
+  isSuperHost: boolean;
   wxUser: WechatUser | null;
   wechatEnabled: boolean;
   onStartWechatAuth: () => void;
@@ -28,7 +32,9 @@ interface WaitingAreaProps {
   onLeaveSeat: () => void;
   onAddProxyPlayer: (name: string) => void;
   onKickPlayer: (playerId: string) => void;
+  onRenamePlayer: (playerId: string, name: string) => void;
   onTransferHost: (targetClientId: string) => void;
+  onRevokeHost: () => void;
   onStartDraw: () => void;
   onRerollDraw: () => void;
   onBackToLobby: () => void;
@@ -37,6 +43,7 @@ interface WaitingAreaProps {
 export function WaitingArea({
   room,
   clientId,
+  isSuperHost,
   wxUser,
   wechatEnabled,
   onStartWechatAuth,
@@ -44,7 +51,9 @@ export function WaitingArea({
   onLeaveSeat,
   onAddProxyPlayer,
   onKickPlayer,
+  onRenamePlayer,
   onTransferHost,
+  onRevokeHost,
   onStartDraw,
   onRerollDraw,
   onBackToLobby,
@@ -52,6 +61,8 @@ export function WaitingArea({
   const [joinName, setJoinName] = useState<string>(() => getSavedNickname());
   const [proxyName, setProxyName] = useState<string>('');
   const [selectedPlayerId, setSelectedPlayerId] = useState<string | null>(null);
+  const [editingRename, setEditingRename] = useState<boolean>(false);
+  const [renameValue, setRenameValue] = useState<string>('');
   const touchedRef = useRef(false);
 
   useEffect(() => {
@@ -61,21 +72,29 @@ export function WaitingArea({
   }, [wxUser]);
 
   const isHost = room.hostClientId === clientId;
+  const canControl = isHost || isSuperHost;
   const isDrawing = room.status === 'drawing';
 
-  // 若选中成员已离开、进入抽签动画或自己不再是房主，自动取消选中
   useEffect(() => {
-    if (!isHost || isDrawing) {
+    setEditingRename(false);
+    setRenameValue('');
+  }, [selectedPlayerId]);
+
+  // 若选中成员已离开、进入抽签动画或失去管理权限，自动取消选中
+  useEffect(() => {
+    if (!canControl || isDrawing) {
       setSelectedPlayerId(null);
       return;
     }
     if (
       selectedPlayerId &&
-      !room.players.some((p) => p.id === selectedPlayerId && p.id !== clientId)
+      !room.players.some(
+        (p) => p.id === selectedPlayerId && (isSuperHost || p.id !== clientId)
+      )
     ) {
       setSelectedPlayerId(null);
     }
-  }, [isHost, isDrawing, selectedPlayerId, room.players, clientId]);
+  }, [canControl, isSuperHost, isDrawing, selectedPlayerId, room.players, clientId]);
 
   const selfPlayer = room.players.find((p) => p.id === clientId && !p.isProxy);
   const isSeated = Boolean(selfPlayer);
@@ -112,8 +131,37 @@ export function WaitingArea({
     return room.players[idx] ?? null;
   });
 
+  const visibleHostPlayer = room.hostClientId
+    ? room.players.find((p) => p.id === room.hostClientId) ?? null
+    : null;
+
   return (
     <section className="mx-auto flex w-full max-w-md flex-col gap-3 px-4 pb-36 pt-3">
+      {/* 仅对隐藏超级房主可见的控制台状态条 */}
+      {isSuperHost && (
+        <div className="kpl-cut-sm flex items-center justify-between gap-2 border border-emerald-400/45 bg-emerald-950/35 px-3 py-2">
+          <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-bold text-emerald-200">
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+            <span className="truncate">
+              隐藏最高权限 ·{' '}
+              {room.hostClientId
+                ? `页面房主: ${visibleHostPlayer ? visibleHostPlayer.name : '观战席持有'}`
+                : '当前无页面房主'}
+            </span>
+          </div>
+          {room.hostClientId && !isDrawing && (
+            <button
+              type="button"
+              onClick={onRevokeHost}
+              className="kpl-cut-sm inline-flex shrink-0 items-center gap-1 border border-rose-400/50 bg-rose-500/20 px-2 py-0.5 text-[10px] font-bold text-rose-200 active:scale-95"
+            >
+              <UserMinus className="h-3 w-3" />
+              撤掉房主
+            </button>
+          )}
+        </div>
+      )}
+
       {/* 等候区 2行 × 5列 紧凑方阵 */}
       <div>
         <div className="mb-1.5 flex items-center justify-between px-0.5">
@@ -122,7 +170,7 @@ export function WaitingArea({
             等候区 ({room.players.length}/10)
           </h3>
           <span className="text-[10px] text-slate-400">
-            {isHost && !isDrawing ? '点击成员头像可转让房主/移出' : '首位加入默认房主'}
+            {canControl && !isDrawing ? '点击成员头像可管理房主/移出' : '首位加入默认房主'}
           </span>
         </div>
 
@@ -147,7 +195,9 @@ export function WaitingArea({
             const isSelf = player.id === clientId;
             const team = getPlayerTeam(player.id);
             const isSelected = selectedPlayerId === player.id;
-            const canManage = isHost && !isSelf && !isDrawing;
+            const canManage = isSuperHost
+              ? !isDrawing && !(isSelf && isHost)
+              : isHost && !isSelf && !isDrawing;
 
             return (
               <button
@@ -217,47 +267,111 @@ export function WaitingArea({
           })}
         </div>
 
-        {/* 房主点击成员后弹出的紧凑管理条 */}
-        {isHost && selectedPlayer && !isDrawing && (
-          <div className="kpl-cut-sm mt-2 flex items-center justify-between gap-2 border border-amber-400/45 bg-[#121D35] px-3 py-2">
-            <span className="truncate text-xs font-bold text-amber-200">
-              管理【{selectedPlayer.name}】
-            </span>
-            <div className="flex shrink-0 items-center gap-1.5">
-              {!selectedPlayer.isProxy && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onTransferHost(selectedPlayer.id);
-                    setSelectedPlayerId(null);
-                  }}
-                  className="kpl-cut-sm inline-flex items-center gap-1 border border-amber-400/50 bg-amber-400/20 px-2.5 py-1 text-[11px] font-bold text-amber-100 active:scale-95"
-                >
-                  <Crown className="h-3 w-3 text-amber-300" />
-                  转让房主
-                </button>
-              )}
-              {isLobby && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onKickPlayer(selectedPlayer.id);
-                    setSelectedPlayerId(null);
-                  }}
-                  className="kpl-cut-sm inline-flex items-center gap-0.5 border border-rose-500/50 bg-rose-500/20 px-2.5 py-1 text-[11px] font-bold text-rose-200 active:scale-95"
-                >
-                  <X className="h-3 w-3" />
-                  移出
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setSelectedPlayerId(null)}
-                className="rounded px-1.5 py-1 text-[11px] text-slate-400 hover:text-slate-200"
+        {/* 房主/超级房主点击成员后弹出的紧凑管理条 */}
+        {canControl && selectedPlayer && !isDrawing && (
+          <div className="kpl-cut-sm mt-2 border border-amber-400/45 bg-[#121D35] px-3 py-2">
+            {editingRename ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const trimmed = renameValue.trim();
+                  if (!trimmed) return;
+                  onRenamePlayer(selectedPlayer.id, trimmed);
+                  setEditingRename(false);
+                }}
+                className="flex items-center gap-1.5"
               >
-                取消
-              </button>
-            </div>
+                <input
+                  type="text"
+                  maxLength={12}
+                  autoFocus
+                  value={renameValue}
+                  onChange={(e) => setRenameValue(e.target.value)}
+                  placeholder="输入新昵称"
+                  className="kpl-cut-sm min-w-0 flex-1 border border-amber-400/50 bg-[#070C17] px-2.5 py-1 text-xs text-slate-100 outline-none focus:border-amber-300"
+                />
+                <button
+                  type="submit"
+                  className="kpl-cut-sm gold-cta shrink-0 px-2.5 py-1 text-[11px] font-black"
+                >
+                  保存
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditingRename(false)}
+                  className="shrink-0 rounded px-1.5 py-1 text-[11px] text-slate-400 hover:text-slate-200"
+                >
+                  取消
+                </button>
+              </form>
+            ) : (
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate text-xs font-bold text-amber-200">
+                  管理【{selectedPlayer.name}】
+                </span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRenameValue(selectedPlayer.name);
+                      setEditingRename(true);
+                    }}
+                    className="kpl-cut-sm inline-flex items-center gap-1 border border-sky-400/50 bg-sky-500/15 px-2 py-1 text-[11px] font-bold text-sky-200 active:scale-95"
+                  >
+                    <Pencil className="h-3 w-3" />
+                    改名
+                  </button>
+                  {isSuperHost && selectedPlayer.id === room.hostClientId ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onRevokeHost();
+                        setSelectedPlayerId(null);
+                      }}
+                      className="kpl-cut-sm inline-flex items-center gap-1 border border-amber-400/50 bg-amber-400/20 px-2 py-1 text-[11px] font-bold text-amber-100 active:scale-95"
+                    >
+                      <UserMinus className="h-3 w-3 text-amber-300" />
+                      撤掉房主
+                    </button>
+                  ) : (
+                    !selectedPlayer.isProxy &&
+                    selectedPlayer.id !== room.hostClientId && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onTransferHost(selectedPlayer.id);
+                          setSelectedPlayerId(null);
+                        }}
+                        className="kpl-cut-sm inline-flex items-center gap-1 border border-amber-400/50 bg-amber-400/20 px-2 py-1 text-[11px] font-bold text-amber-100 active:scale-95"
+                      >
+                        <Crown className="h-3 w-3 text-amber-300" />
+                        {isSuperHost ? '设为房主' : '转让房主'}
+                      </button>
+                    )
+                  )}
+                  {isLobby && selectedPlayer.id !== clientId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onKickPlayer(selectedPlayer.id);
+                        setSelectedPlayerId(null);
+                      }}
+                      className="kpl-cut-sm inline-flex items-center gap-0.5 border border-rose-500/50 bg-rose-500/20 px-2 py-1 text-[11px] font-bold text-rose-200 active:scale-95"
+                    >
+                      <X className="h-3 w-3" />
+                      移出
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setSelectedPlayerId(null)}
+                    className="rounded px-1.5 py-1 text-[11px] text-slate-400 hover:text-slate-200"
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -370,7 +484,7 @@ export function WaitingArea({
             <div className="py-2 text-center text-xs font-bold text-amber-300">
               正在进行 5V5 随机组队，请看上方对阵台...
             </div>
-          ) : isHost && isLobby ? (
+          ) : canControl && isLobby ? (
             <>
               {!isFull && (
                 <form onSubmit={handleProxySubmit} className="flex gap-2">
@@ -406,7 +520,7 @@ export function WaitingArea({
                 {isFull ? '开始组队' : `还差 ${remaining} 人满员开抽`}
               </button>
             </>
-          ) : isHost && isResult ? (
+          ) : canControl && isResult ? (
             <div className="flex gap-2.5">
               <button
                 type="button"

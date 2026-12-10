@@ -40,13 +40,18 @@ export type ClientMessage =
   | { type: 'LEAVE_SEAT'; clientId: string }
   | { type: 'ADD_PROXY_PLAYER'; clientId: string; name: string; avatar?: string }
   | { type: 'KICK_PLAYER'; clientId: string; playerId: string }
+  | { type: 'RENAME_PLAYER'; clientId: string; playerId: string; name: string }
   | { type: 'TRANSFER_HOST'; clientId: string; targetClientId: string }
   | { type: 'START_DRAW'; clientId: string }
   | { type: 'REROLL_DRAW'; clientId: string }
   | { type: 'BACK_TO_LOBBY'; clientId: string }
+  | { type: 'AUTH_HOST_PASSWORD'; clientId: string; password: string }
+  | { type: 'CLEAR_SUPER_HOST'; clientId: string }
+  | { type: 'REVOKE_HOST'; clientId: string }
   | { type: 'PING' };
 
 export type ServerMessage =
-  | { type: 'ROOM_STATE'; room: RoomState; serverTime: number }
+  | { type: 'ROOM_STATE'; room: RoomState; serverTime: number; isSuperHost: boolean }
+  | { type: 'AUTH_RESULT'; role: 'host' | 'super_host' | 'none'; message: string }
   | { type: 'ERROR'; message: string; code?: string }
   | { type: 'PONG'; serverTime: number };
