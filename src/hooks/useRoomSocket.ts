@@ -1,8 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ClientMessage, RoomState, ServerMessage } from '../types';
+import type { ClientMessage, PairingControlConfig, RoomState, ServerMessage } from '../types';
 
 const CLIENT_ID_KEY = 'hok_5v5_client_id';
 const NICKNAME_KEY = 'hok_5v5_nickname';
+const DEFAULT_PAIRING_CONTROL: PairingControlConfig = {
+  enabled: false,
+  keywords: [],
+  probability: 100,
+};
 
 function createClientId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -50,6 +55,9 @@ export function useRoomSocket({ onError, onAuthResult }: UseRoomSocketOptions) {
   const [clientId] = useState<string>(() => getOrCreateClientId());
   const [room, setRoom] = useState<RoomState | null>(null);
   const [isSuperHost, setIsSuperHost] = useState<boolean>(false);
+  const [pairingControl, setPairingControl] = useState<PairingControlConfig>(
+    DEFAULT_PAIRING_CONTROL
+  );
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('connecting');
   const [serverTimeOffset, setServerTimeOffset] = useState<number>(0);
 
@@ -131,7 +139,13 @@ export function useRoomSocket({ onError, onAuthResult }: UseRoomSocketOptions) {
       if (data.type === 'ROOM_STATE') {
         setServerTimeOffset(data.serverTime - Date.now());
         setRoom(data.room);
-        setIsSuperHost(Boolean(data.isSuperHost));
+        const superFlag = Boolean(data.isSuperHost);
+        setIsSuperHost(superFlag);
+        if (superFlag && data.pairingControl) {
+          setPairingControl(data.pairingControl);
+        } else if (!superFlag) {
+          setPairingControl(DEFAULT_PAIRING_CONTROL);
+        }
       } else if (data.type === 'AUTH_RESULT') {
         onAuthResultRef.current?.(data.role, data.message);
       } else if (data.type === 'PONG') {
@@ -201,6 +215,7 @@ export function useRoomSocket({ onError, onAuthResult }: UseRoomSocketOptions) {
     clientId,
     room,
     isSuperHost,
+    pairingControl,
     connectionStatus,
     serverTimeOffset,
     sendMessage,
