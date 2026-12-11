@@ -49,10 +49,16 @@ export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting';
 interface UseRoomSocketOptions {
   onError: (message: string, code?: string) => void;
   onAuthResult?: (role: 'host' | 'super_host' | 'none', message: string) => void;
+  onPairingControlSaved?: (message: string) => void;
 }
 
-export function useRoomSocket({ onError, onAuthResult }: UseRoomSocketOptions) {
+export function useRoomSocket({
+  onError,
+  onAuthResult,
+  onPairingControlSaved,
+}: UseRoomSocketOptions) {
   const [clientId] = useState<string>(() => getOrCreateClientId());
+  const [selfPlayerId, setSelfPlayerId] = useState<string>('');
   const [room, setRoom] = useState<RoomState | null>(null);
   const [isSuperHost, setIsSuperHost] = useState<boolean>(false);
   const [pairingControl, setPairingControl] = useState<PairingControlConfig>(
@@ -65,6 +71,7 @@ export function useRoomSocket({ onError, onAuthResult }: UseRoomSocketOptions) {
   const pendingMessagesRef = useRef<ClientMessage[]>([]);
   const onErrorRef = useRef(onError);
   const onAuthResultRef = useRef(onAuthResult);
+  const onPairingControlSavedRef = useRef(onPairingControlSaved);
   const reconnectAttemptRef = useRef<number>(0);
   const reconnectTimerRef = useRef<number | null>(null);
   const pingTimerRef = useRef<number | null>(null);
@@ -72,6 +79,7 @@ export function useRoomSocket({ onError, onAuthResult }: UseRoomSocketOptions) {
 
   onErrorRef.current = onError;
   onAuthResultRef.current = onAuthResult;
+  onPairingControlSavedRef.current = onPairingControlSaved;
 
   const sendMessage = useCallback((msg: ClientMessage) => {
     const ws = wsRef.current;
@@ -139,6 +147,9 @@ export function useRoomSocket({ onError, onAuthResult }: UseRoomSocketOptions) {
       if (data.type === 'ROOM_STATE') {
         setServerTimeOffset(data.serverTime - Date.now());
         setRoom(data.room);
+        if (typeof data.selfPlayerId === 'string') {
+          setSelfPlayerId(data.selfPlayerId);
+        }
         const superFlag = Boolean(data.isSuperHost);
         setIsSuperHost(superFlag);
         if (superFlag && data.pairingControl) {
@@ -148,6 +159,9 @@ export function useRoomSocket({ onError, onAuthResult }: UseRoomSocketOptions) {
         }
       } else if (data.type === 'AUTH_RESULT') {
         onAuthResultRef.current?.(data.role, data.message);
+      } else if (data.type === 'PAIRING_CONTROL_SAVED') {
+        setPairingControl(data.pairingControl);
+        onPairingControlSavedRef.current?.(data.message);
       } else if (data.type === 'PONG') {
         setServerTimeOffset(data.serverTime - Date.now());
       } else if (data.type === 'ERROR') {
@@ -213,6 +227,7 @@ export function useRoomSocket({ onError, onAuthResult }: UseRoomSocketOptions) {
 
   return {
     clientId,
+    selfPlayerId,
     room,
     isSuperHost,
     pairingControl,

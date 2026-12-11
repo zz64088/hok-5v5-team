@@ -38,15 +38,27 @@ npm run dev:client
 
 本项目采用单端口自包含架构（Express + WebSocket 托管同一端口），无数据库依赖，可免费部署到以下平台：
 
-### 方案 A：Render（永久免费，零配置）
+### 方案 A：Render（永久免费，支持 Upstash 持久化与定时保活）
 
 1. 将本仓库推送到 GitHub。
 2. 登录 [Render](https://render.com)，点击 **New + → Blueprint**（或 **Web Service**）。
 3. 关联你的 GitHub 仓库，Render 会自动识别 `render.yaml`：
-   - Build Command: `npm install && npm run build`
+   - Build Command: `npm install --include=dev && npm run build`
    - Start Command: `npm start`
 4. 部署完成后即可获得 `https://xxx.onrender.com` 专属 HTTPS 链接，直接发微信群即可使用。
-   > 注：Render 免费实例在 15 分钟无访问后会休眠，首次打开需等待约 20~30 秒唤醒。
+
+#### 永久防休眠与重启恢复（完全免费组合）
+
+1. **Upstash Redis 免费存储（重启后自动恢复等候区与分组数据）**：
+   - 注册 [Upstash](https://upstash.com) 免费账号并创建一个 Redis 数据库，在详情页复制 `UPSTASH_REDIS_REST_URL` 和 `UPSTASH_REDIS_REST_TOKEN`。
+   - 在 Render 服务的 **Environment** 中添加：
+     - `UPSTASH_REDIS_REST_URL`
+     - `UPSTASH_REDIS_REST_TOKEN`
+     - `UPSTASH_REDIS_KEY`（可选，默认 `hok5v5:room:MAIN`）
+   - 配置后，每次入座、改名、房主变更与 5v5 分组都会自动写入 Upstash；服务重启后访问 `/api/health` 可看到 `"storage":"upstash","hydrated":true`。
+2. **cron-job.org 免费保活（避免 15 分钟无访问休眠）**：
+   - 注册 [cron-job.org](https://cron-job.org)，新建 Cronjob，URL 填 `https://你的域名/api/health`，执行频率设为每 **10 分钟** 一次即可。
+   - 注：只要 Render 账号下仅运行 1 个免费 Web Service，每月 750 小时免费额度刚好覆盖全月 24 小时在线。
 
 ### 方案 B：ClawCloud Run（国内访问快、支持容器不休眠）
 

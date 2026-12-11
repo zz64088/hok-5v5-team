@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { KeyRound, ShieldCheck, SlidersHorizontal, Sparkles, X } from 'lucide-react';
 import type { PairingControlConfig, Player } from '../types';
 
@@ -30,16 +30,27 @@ export function HostPasswordModal({
   const [kw3, setKw3] = useState<string>(pairingControl.keywords[2] || '');
   const [probability, setProbability] = useState<number>(pairingControl.probability ?? 100);
 
+  const wasOpenRef = useRef<boolean>(false);
+  const wasSuperHostRef = useRef<boolean>(false);
+
+  // 仅在弹窗刚打开或刚激活超级房主时从服务端同步一次，避免编辑期间被房间广播冲掉草稿
   useEffect(() => {
-    if (!open) return;
-    setEnabled(pairingControl.enabled);
-    setKw1(pairingControl.keywords[0] || '');
-    setKw2(pairingControl.keywords[1] || '');
-    setKw3(pairingControl.keywords[2] || '');
-    setProbability(
-      typeof pairingControl.probability === 'number' ? pairingControl.probability : 100
-    );
-  }, [open, pairingControl]);
+    const justOpened = open && !wasOpenRef.current;
+    const justBecameSuper = open && isSuperHost && !wasSuperHostRef.current;
+
+    if (justOpened || justBecameSuper) {
+      setEnabled(pairingControl.enabled);
+      setKw1(pairingControl.keywords[0] || '');
+      setKw2(pairingControl.keywords[1] || '');
+      setKw3(pairingControl.keywords[2] || '');
+      setProbability(
+        typeof pairingControl.probability === 'number' ? pairingControl.probability : 100
+      );
+    }
+
+    wasOpenRef.current = open;
+    wasSuperHostRef.current = isSuperHost;
+  }, [open, isSuperHost, pairingControl]);
 
   const activeKeywords = useMemo(() => {
     return [kw1, kw2, kw3]

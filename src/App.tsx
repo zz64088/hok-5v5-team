@@ -44,8 +44,16 @@ export function App() {
     [showToast]
   );
 
+  const handlePairingControlSaved = useCallback(
+    (message: string) => {
+      showToast('success', message);
+    },
+    [showToast]
+  );
+
   const {
     clientId,
+    selfPlayerId,
     room,
     isSuperHost,
     pairingControl,
@@ -55,6 +63,7 @@ export function App() {
   } = useRoomSocket({
     onError: handleSocketError,
     onAuthResult: handleAuthResult,
+    onPairingControlSaved: handlePairingControlSaved,
   });
 
   const handleToggleMute = () => {
@@ -117,7 +126,6 @@ export function App() {
 
   const handleUpdatePairingControl = (config: PairingControlConfig) => {
     sendMessage({ type: 'UPDATE_PAIRING_CONTROL', clientId, config });
-    showToast('success', '隐藏配队配置已保存');
   };
 
   const handleStartDraw = () => {
@@ -186,7 +194,7 @@ export function App() {
 
           <ArenaStage
             room={room}
-            clientId={clientId}
+            clientId={selfPlayerId}
             serverTimeOffset={serverTimeOffset}
             muted={muted}
             onCopyReport={handleCopyReport}
@@ -194,7 +202,7 @@ export function App() {
 
           <WaitingArea
             room={room}
-            clientId={clientId}
+            clientId={selfPlayerId}
             isSuperHost={isSuperHost}
             wxUser={wxUser}
             wechatEnabled={wechatEnabled}
