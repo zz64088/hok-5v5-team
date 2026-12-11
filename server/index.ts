@@ -35,67 +35,99 @@ if (fs.existsSync(DIST_DIR)) {
 }
 
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server, path: '/ws' });
+const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 16 * 1024 });
 const roomManager = new RoomManager();
 
-wss.on('connection', (ws) => {
+function extractClientIp(req: http.IncomingMessage): string {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    return xff.split(',')[0].trim();
+  }
+  if (Array.isArray(xff) && xff.length > 0 && xff[0].trim()) {
+    return xff[0].split(',')[0].trim();
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+wss.on('connection', (ws, req) => {
+  const clientIp = extractClientIp(req);
+
   ws.on('message', (raw) => {
-    let msg: ClientMessage;
+    let parsed: unknown;
     try {
-      msg = JSON.parse(raw.toString()) as ClientMessage;
+      parsed = JSON.parse(raw.toString());
     } catch {
       ws.send(JSON.stringify({ type: 'ERROR', message: '无效的消息格式' }));
       return;
     }
 
-    switch (msg.type) {
-      case 'PING':
-        ws.send(JSON.stringify({ type: 'PONG', serverTime: Date.now() }));
-        break;
-      case 'JOIN_ROOM':
-        roomManager.joinRoom(msg.clientId, ws);
-        break;
-      case 'JOIN_SEAT':
-        roomManager.joinSeat(msg.clientId, msg.name, ws, msg.avatar);
-        break;
-      case 'LEAVE_SEAT':
-        roomManager.leaveSeat(msg.clientId, ws);
-        break;
-      case 'ADD_PROXY_PLAYER':
-        roomManager.addProxyPlayer(msg.clientId, msg.name, ws, msg.avatar);
-        break;
-      case 'KICK_PLAYER':
-        roomManager.kickPlayer(msg.clientId, msg.playerId, ws);
-        break;
-      case 'RENAME_PLAYER':
-        roomManager.renamePlayer(msg.clientId, msg.playerId, msg.name, ws);
-        break;
-      case 'TRANSFER_HOST':
-        roomManager.transferHost(msg.clientId, msg.targetClientId, ws);
-        break;
-      case 'START_DRAW':
-        roomManager.startDraw(msg.clientId, ws);
-        break;
-      case 'REROLL_DRAW':
-        roomManager.rerollDraw(msg.clientId, ws);
-        break;
-      case 'BACK_TO_LOBBY':
-        roomManager.backToLobby(msg.clientId, ws);
-        break;
-      case 'AUTH_HOST_PASSWORD':
-        roomManager.authHostPassword(msg.clientId, msg.password, ws);
-        break;
-      case 'CLEAR_SUPER_HOST':
-        roomManager.clearSuperHost(msg.clientId, ws);
-        break;
-      case 'REVOKE_HOST':
-        roomManager.revokeHost(msg.clientId, ws);
-        break;
-      case 'UPDATE_PAIRING_CONTROL':
-        roomManager.updatePairingControl(msg.clientId, msg.config, ws);
-        break;
-      default:
-        ws.send(JSON.stringify({ type: 'ERROR', message: '不支持的操作类型' }));
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      Array.isArray(parsed) ||
+      typeof (parsed as { type?: unknown }).type !== 'string'
+    ) {
+      ws.send(JSON.stringify({ type: 'ERROR', message: '无效的消息格式' }));
+      return;
+    }
+
+    const msg = parsed as ClientMessage;
+
+    try {
+      switch (msg.type) {
+        case 'PING':
+          ws.send(JSON.stringify({ type: 'PONG', serverTime: Date.now() }));
+          break;
+        case 'JOIN_ROOM':
+          roomManager.joinRoom(msg.clientId, ws, clientIp);
+          break;
+        case 'JOIN_SEAT':
+          roomManager.joinSeat(ws, msg.name, msg.avatar);
+          break;
+        case 'LEAVE_SEAT':
+          roomManager.leaveSeat(ws);
+          break;
+        case 'ADD_PROXY_PLAYER':
+          roomManager.addProxyPlayer(ws, msg.name, msg.avatar);
+          break;
+        case 'KICK_PLAYER':
+          roomManager.kickPlayer(ws, msg.playerId);
+          break;
+        case 'RENAME_PLAYER':
+          roomManager.renamePlayer(ws, msg.playerId, msg.name);
+          break;
+        case 'TRANSFER_HOST':
+          roomManager.transferHost(ws, msg.targetClientId);
+          break;
+        case 'START_DRAW':
+          roomManager.startDraw(ws);
+          break;
+        case 'REROLL_DRAW':
+          roomManager.rerollDraw(ws);
+          break;
+        case 'BACK_TO_LOBBY':
+          roomManager.backToLobby(ws);
+          break;
+        case 'AUTH_HOST_PASSWORD':
+          roomManager.authHostPassword(ws, msg.password);
+          break;
+        case 'CLEAR_SUPER_HOST':
+          roomManager.clearSuperHost(ws);
+          break;
+        case 'REVOKE_HOST':
+          roomManager.revokeHost(ws);
+          break;
+        case 'UPDATE_PAIRING_CONTROL':
+          roomManager.updatePairingControl(ws, msg.config);
+          break;
+        default:
+          ws.send(JSON.stringify({ type: 'ERROR', message: '不支持的操作类型' }));
+      }
+    } catch (err) {
+      console.error('[WS] 处理消息异常:', err);
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify({ type: 'ERROR', message: '请求处理失败' }));
+      }
     }
   });
 

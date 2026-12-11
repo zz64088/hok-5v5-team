@@ -62,9 +62,15 @@ export type ServerMessage =
       type: 'ROOM_STATE';
       room: RoomState;
       serverTime: number;
+      selfPlayerId: string;
       isSuperHost: boolean;
       pairingControl?: PairingControlConfig;
     }
   | { type: 'AUTH_RESULT'; role: 'host' | 'super_host' | 'none'; message: string }
+  | {
+      type: 'PAIRING_CONTROL_SAVED';
+      message: string;
+      pairingControl: PairingControlConfig;
+    }
   | { type: 'ERROR'; message: string; code?: string }
   | { type: 'PONG'; serverTime: number };

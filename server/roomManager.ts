@@ -16,18 +16,39 @@ const DRAW_DURATION_MS = 3800;
 
 const BACKUP_PASSWORD = (process.env.HOST_BACKUP_PASSWORD || '6666').trim();
 const MASTER_PASSWORD = (process.env.HOST_MASTER_PASSWORD || '888888').trim();
+const PUBLIC_ID_SECRET = (
+  process.env.SESSION_SECRET ||
+  process.env.HOST_MASTER_PASSWORD ||
+  'hok5v5-public-id-salt'
+).trim();
+
+const AUTH_WINDOW_MS = 60_000;
+const AUTH_MAX_FAILS = 5;
+const AUTH_LOCK_MS = 60_000;
+
+interface SocketSession {
+  clientId: string;
+  publicId: string;
+  ip: string;
+}
+
+interface AuthRateRecord {
+  fails: number;
+  windowStart: number;
+  lockedUntil: number;
+}
 
 interface InternalRoom {
   roomId: string;
-  hostClientId: string;
-  superHostClientId: string;
+  hostClientId: string; // 公开 playerId (p_xxxx)
+  superHostClientId: string; // 私密 clientId，绝不下发前端
   status: 'lobby' | 'drawing' | 'result';
   players: Player[];
   roundCount: number;
   drawResult: DrawResult | null;
   pairingControl: PairingControlConfig;
   updatedAt: number;
-  sockets: Map<WebSocket, string>; // ws -> clientId
+  sockets: Map<WebSocket, SocketSession>;
   drawTimer: NodeJS.Timeout | null;
 }
 
@@ -42,6 +63,7 @@ function createDefaultPairingControl(): PairingControlConfig {
 export class RoomManager {
   private room: InternalRoom;
   private readonly store: RoomStore;
+  private readonly authRateLimit = new Map<string, AuthRateRecord>();
   private hydrated = false;
 
   constructor(store?: RoomStore) {
@@ -205,16 +227,52 @@ export class RoomManager {
     return this.room.players.some((p) => p.name.toLowerCase() === lower);
   }
 
-  private hasActiveSocketForClient(clientId: string): boolean {
-    for (const cid of this.room.sockets.values()) {
-      if (cid === clientId) return true;
+  private derivePublicId(clientId: string): string {
+    const digest = crypto
+      .createHmac('sha256', PUBLIC_ID_SECRET)
+      .update(clientId)
+      .digest('hex')
+      .slice(0, 16);
+    return `p_${digest}`;
+  }
+
+  private verifyPassword(input: string, expected: string): boolean {
+    const a = crypto.createHash('sha256').update(input).digest();
+    const b = crypto.createHash('sha256').update(expected).digest();
+    return crypto.timingSafeEqual(a, b);
+  }
+
+  private requireSession(ws: WebSocket): SocketSession | null {
+    const session = this.room.sockets.get(ws);
+    if (!session) {
+      this.sendError(ws, '请先加入房间');
+      return null;
+    }
+    return session;
+  }
+
+  private hasActiveSocketForPublicId(publicId: string): boolean {
+    for (const session of this.room.sockets.values()) {
+      if (session.publicId === publicId) return true;
     }
     return false;
   }
 
-  private hasHostPermission(clientId: string): boolean {
-    if (!clientId) return false;
-    return clientId === this.room.hostClientId || clientId === this.room.superHostClientId;
+  private isSuperHostSession(session: SocketSession): boolean {
+    return Boolean(
+      this.room.superHostClientId && session.clientId === this.room.superHostClientId
+    );
+  }
+
+  private isSuperHostPublicId(publicId: string): boolean {
+    return Boolean(
+      this.room.superHostClientId &&
+        publicId === this.derivePublicId(this.room.superHostClientId)
+    );
+  }
+
+  private hasHostPermission(session: SocketSession): boolean {
+    return session.publicId === this.room.hostClientId || this.isSuperHostSession(session);
   }
 
   private toRoomState(): RoomState {
@@ -252,15 +310,14 @@ export class RoomManager {
   private broadcastRoom(): void {
     const state = this.toRoomState();
     const serverTime = Date.now();
-    for (const [ws, wsClientId] of this.room.sockets.entries()) {
+    for (const [ws, session] of this.room.sockets.entries()) {
       if (ws.readyState === ws.OPEN) {
-        const isSuper = Boolean(
-          this.room.superHostClientId && wsClientId === this.room.superHostClientId
-        );
+        const isSuper = this.isSuperHostSession(session);
         const payload: ServerMessage = {
           type: 'ROOM_STATE',
           room: state,
           serverTime,
+          selfPlayerId: session.publicId,
           isSuperHost: isSuper,
           ...(isSuper
             ? {
@@ -392,14 +449,16 @@ export class RoomManager {
     }, DRAW_DURATION_MS);
   }
 
-  public joinRoom(clientId: string, ws: WebSocket): void {
-    if (!clientId) {
+  public joinRoom(rawClientId: string, ws: WebSocket, ip = 'unknown'): void {
+    const clientId = typeof rawClientId === 'string' ? rawClientId.trim() : '';
+    if (!clientId || clientId.length > 128) {
       this.sendError(ws, '客户端标识无效');
       return;
     }
 
-    this.room.sockets.set(ws, clientId);
-    const seatedPlayer = this.room.players.find((p) => p.id === clientId && !p.isProxy);
+    const publicId = this.derivePublicId(clientId);
+    this.room.sockets.set(ws, { clientId, publicId, ip });
+    const seatedPlayer = this.room.players.find((p) => p.id === publicId && !p.isProxy);
     if (seatedPlayer) {
       seatedPlayer.connected = true;
     }
@@ -409,12 +468,12 @@ export class RoomManager {
   }
 
   public handleDisconnect(ws: WebSocket): void {
-    const clientId = this.room.sockets.get(ws);
-    if (!clientId) return;
+    const session = this.room.sockets.get(ws);
+    if (!session) return;
 
     this.room.sockets.delete(ws);
-    if (!this.hasActiveSocketForClient(clientId)) {
-      const player = this.room.players.find((p) => p.id === clientId && !p.isProxy);
+    if (!this.hasActiveSocketForPublicId(session.publicId)) {
+      const player = this.room.players.find((p) => p.id === session.publicId && !p.isProxy);
       if (player) {
         player.connected = false;
       }
@@ -423,20 +482,39 @@ export class RoomManager {
     this.broadcastRoom();
   }
 
-  public authHostPassword(clientId: string, rawPassword: string, ws: WebSocket): void {
-    if (!clientId) {
-      this.sendError(ws, '客户端标识无效');
+  private pruneAuthRateLimit(now: number): void {
+    if (this.authRateLimit.size <= 500) return;
+    for (const [key, rec] of this.authRateLimit.entries()) {
+      if (now >= rec.lockedUntil && now - rec.windowStart > AUTH_WINDOW_MS) {
+        this.authRateLimit.delete(key);
+      }
+    }
+  }
+
+  public authHostPassword(ws: WebSocket, rawPassword: string): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
+    const now = Date.now();
+    this.pruneAuthRateLimit(now);
+    const rateKey = session.ip || session.clientId;
+    const record = this.authRateLimit.get(rateKey);
+    if (record && now < record.lockedUntil) {
+      const waitSec = Math.max(1, Math.ceil((record.lockedUntil - now) / 1000));
+      this.sendError(ws, `尝试次数过多，请 ${waitSec} 秒后再试`);
       return;
     }
+
     const password = typeof rawPassword === 'string' ? rawPassword.trim() : '';
     if (!password) {
       this.sendError(ws, '请输入房主口令');
       return;
     }
 
-    if (password === MASTER_PASSWORD) {
-      this.room.superHostClientId = clientId;
-      this.room.updatedAt = Date.now();
+    if (this.verifyPassword(password, MASTER_PASSWORD)) {
+      this.authRateLimit.delete(rateKey);
+      this.room.superHostClientId = session.clientId;
+      this.room.updatedAt = now;
       this.send(ws, {
         type: 'AUTH_RESULT',
         role: 'super_host',
@@ -447,9 +525,10 @@ export class RoomManager {
       return;
     }
 
-    if (password === BACKUP_PASSWORD) {
-      this.room.hostClientId = clientId;
-      this.room.updatedAt = Date.now();
+    if (this.verifyPassword(password, BACKUP_PASSWORD)) {
+      this.authRateLimit.delete(rateKey);
+      this.room.hostClientId = session.publicId;
+      this.room.updatedAt = now;
       this.send(ws, {
         type: 'AUTH_RESULT',
         role: 'host',
@@ -460,11 +539,28 @@ export class RoomManager {
       return;
     }
 
+    // 记录口令失败次数，60 秒内输错 5 次后锁定 60 秒
+    const nextRec: AuthRateRecord =
+      record && now - record.windowStart <= AUTH_WINDOW_MS
+        ? { ...record, fails: record.fails + 1 }
+        : { fails: 1, windowStart: now, lockedUntil: 0 };
+
+    if (nextRec.fails >= AUTH_MAX_FAILS) {
+      nextRec.lockedUntil = now + AUTH_LOCK_MS;
+      this.authRateLimit.set(rateKey, nextRec);
+      this.sendError(ws, '尝试次数过多，请 60 秒后再试');
+      return;
+    }
+
+    this.authRateLimit.set(rateKey, nextRec);
     this.sendError(ws, '房主口令不正确');
   }
 
-  public clearSuperHost(clientId: string, ws: WebSocket): void {
-    if (!clientId || clientId !== this.room.superHostClientId) {
+  public clearSuperHost(ws: WebSocket): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
+    if (!this.isSuperHostSession(session)) {
       this.sendError(ws, '当前未激活隐藏最高权限');
       return;
     }
@@ -479,8 +575,11 @@ export class RoomManager {
     this.persist();
   }
 
-  public revokeHost(clientId: string, ws: WebSocket): void {
-    if (!clientId || clientId !== this.room.superHostClientId) {
+  public revokeHost(ws: WebSocket): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
+    if (!this.isSuperHostSession(session)) {
       this.sendError(ws, '仅隐藏超级房主可撤掉当前页面房主');
       return;
     }
@@ -494,31 +593,38 @@ export class RoomManager {
     this.persist();
   }
 
-  public updatePairingControl(
-    clientId: string,
-    config: PairingControlConfig,
-    ws: WebSocket
-  ): void {
-    if (!clientId || clientId !== this.room.superHostClientId) {
+  public updatePairingControl(ws: WebSocket, config: PairingControlConfig): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
+    if (!this.isSuperHostSession(session)) {
       this.sendError(ws, '权限不足');
       return;
     }
     this.room.pairingControl = this.sanitizePairingControl(config);
     this.room.updatedAt = Date.now();
+    this.send(ws, {
+      type: 'PAIRING_CONTROL_SAVED',
+      message: '隐藏配队配置已保存',
+      pairingControl: {
+        enabled: this.room.pairingControl.enabled,
+        keywords: [...this.room.pairingControl.keywords],
+        probability: this.room.pairingControl.probability,
+      },
+    });
     this.broadcastRoom();
     this.persist();
   }
 
-  public joinSeat(clientId: string, name: string, ws: WebSocket, rawAvatar?: string): void {
-    if (!clientId) {
-      this.sendError(ws, '客户端标识无效');
-      return;
-    }
+  public joinSeat(ws: WebSocket, name: string, rawAvatar?: string): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
     if (this.room.status !== 'lobby') {
       this.sendError(ws, '组队进行中或已出结果，暂不可加入等候区');
       return;
     }
-    if (this.room.players.some((p) => p.id === clientId)) {
+    if (this.room.players.some((p) => p.id === session.publicId)) {
       this.sendError(ws, '你已经在等候区中了');
       return;
     }
@@ -540,17 +646,17 @@ export class RoomManager {
     const avatar = this.sanitizeAvatar(rawAvatar);
     const now = Date.now();
     this.room.players.push({
-      id: clientId,
+      id: session.publicId,
       name: check.name,
       ...(avatar ? { avatar } : {}),
       isProxy: false,
-      connected: this.hasActiveSocketForClient(clientId),
+      connected: this.hasActiveSocketForPublicId(session.publicId),
       joinedAt: now,
     });
 
     // 若当前无任何房主，首位进入等候区的真实玩家默认成为页面房主
     if (!this.room.hostClientId) {
-      this.room.hostClientId = clientId;
+      this.room.hostClientId = session.publicId;
     }
 
     this.room.updatedAt = now;
@@ -558,20 +664,23 @@ export class RoomManager {
     this.persist();
   }
 
-  public leaveSeat(clientId: string, ws: WebSocket): void {
+  public leaveSeat(ws: WebSocket): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
     if (this.room.status !== 'lobby') {
       this.sendError(ws, '当前状态不可退出等候区，请等待房主重置准备');
       return;
     }
 
-    const idx = this.room.players.findIndex((p) => p.id === clientId && !p.isProxy);
+    const idx = this.room.players.findIndex((p) => p.id === session.publicId && !p.isProxy);
     if (idx === -1) {
       this.sendError(ws, '你当前不在等候区中');
       return;
     }
 
     this.room.players.splice(idx, 1);
-    if (this.room.hostClientId === clientId) {
+    if (this.room.hostClientId === session.publicId) {
       this.room.hostClientId = this.pickNextHost();
     }
 
@@ -580,8 +689,11 @@ export class RoomManager {
     this.persist();
   }
 
-  public addProxyPlayer(clientId: string, name: string, ws: WebSocket, rawAvatar?: string): void {
-    if (!this.hasHostPermission(clientId)) {
+  public addProxyPlayer(ws: WebSocket, name: string, rawAvatar?: string): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
+    if (!this.hasHostPermission(session)) {
       this.sendError(ws, '仅房主可以代加群友/补位');
       return;
     }
@@ -619,8 +731,11 @@ export class RoomManager {
     this.persist();
   }
 
-  public kickPlayer(clientId: string, playerId: string, ws: WebSocket): void {
-    if (!this.hasHostPermission(clientId)) {
+  public kickPlayer(ws: WebSocket, playerId: string): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
+    if (!this.hasHostPermission(session)) {
       this.sendError(ws, '仅房主可以移出成员');
       return;
     }
@@ -628,16 +743,13 @@ export class RoomManager {
       this.sendError(ws, '仅在等候区准备阶段可移出成员');
       return;
     }
-    if (playerId === clientId) {
+    if (playerId === session.publicId) {
       this.sendError(ws, '不能踢出自己，如需退出请点击“退出等候区”');
       return;
     }
-    if (
-      this.room.superHostClientId &&
-      playerId === this.room.superHostClientId &&
-      clientId !== this.room.superHostClientId
-    ) {
-      this.sendError(ws, '权限不足，无法移出该成员');
+    if (this.isSuperHostPublicId(playerId) && !this.isSuperHostSession(session)) {
+      // 模糊提示，避免暴露隐藏超级房主身份
+      this.sendError(ws, '操作暂未生效，请稍后重试');
       return;
     }
 
@@ -656,8 +768,11 @@ export class RoomManager {
     this.persist();
   }
 
-  public renamePlayer(clientId: string, playerId: string, rawName: string, ws: WebSocket): void {
-    if (!this.hasHostPermission(clientId)) {
+  public renamePlayer(ws: WebSocket, playerId: string, rawName: string): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
+    if (!this.hasHostPermission(session)) {
       this.sendError(ws, '仅房主可以修改成员昵称');
       return;
     }
@@ -665,12 +780,9 @@ export class RoomManager {
       this.sendError(ws, '抽签动画进行中，请稍后再修改昵称');
       return;
     }
-    if (
-      this.room.superHostClientId &&
-      playerId === this.room.superHostClientId &&
-      clientId !== this.room.superHostClientId
-    ) {
-      this.sendError(ws, '权限不足，无法修改该成员昵称');
+    if (this.isSuperHostPublicId(playerId) && !this.isSuperHostSession(session)) {
+      // 模糊提示，避免暴露隐藏超级房主身份
+      this.sendError(ws, '操作暂未生效，请稍后重试');
       return;
     }
 
@@ -710,8 +822,11 @@ export class RoomManager {
     this.persist();
   }
 
-  public transferHost(clientId: string, targetClientId: string, ws: WebSocket): void {
-    if (!this.hasHostPermission(clientId)) {
+  public transferHost(ws: WebSocket, targetPlayerId: string): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
+    if (!this.hasHostPermission(session)) {
       this.sendError(ws, '仅房主可以转让房主权限');
       return;
     }
@@ -720,13 +835,13 @@ export class RoomManager {
       return;
     }
 
-    const isSuper = clientId === this.room.superHostClientId;
-    if (!isSuper && targetClientId === clientId) {
+    const isSuper = this.isSuperHostSession(session);
+    if (!isSuper && targetPlayerId === session.publicId) {
       this.sendError(ws, '你已经是房主了');
       return;
     }
 
-    const target = this.room.players.find((p) => p.id === targetClientId);
+    const target = this.room.players.find((p) => p.id === targetPlayerId);
     if (!target) {
       this.sendError(ws, '目标成员不在等候区中');
       return;
@@ -742,8 +857,11 @@ export class RoomManager {
     this.persist();
   }
 
-  public startDraw(clientId: string, ws: WebSocket): void {
-    if (!this.hasHostPermission(clientId)) {
+  public startDraw(ws: WebSocket): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
+    if (!this.hasHostPermission(session)) {
       this.sendError(ws, '仅房主可以开始组队');
       return;
     }
@@ -759,8 +877,11 @@ export class RoomManager {
     this.executeDraw();
   }
 
-  public rerollDraw(clientId: string, ws: WebSocket): void {
-    if (!this.hasHostPermission(clientId)) {
+  public rerollDraw(ws: WebSocket): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
+    if (!this.hasHostPermission(session)) {
       this.sendError(ws, '仅房主可以重新组队');
       return;
     }
@@ -776,8 +897,11 @@ export class RoomManager {
     this.executeDraw();
   }
 
-  public backToLobby(clientId: string, ws: WebSocket): void {
-    if (!this.hasHostPermission(clientId)) {
+  public backToLobby(ws: WebSocket): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
+    if (!this.hasHostPermission(session)) {
       this.sendError(ws, '仅房主可以重置准备');
       return;
     }
