@@ -6,6 +6,7 @@ import { Toast, type ToastData } from './components/Toast';
 import { WaitingArea } from './components/WaitingArea';
 import { saveNickname, useRoomSocket } from './hooks/useRoomSocket';
 import { useWechatAuth } from './hooks/useWechatAuth';
+import type { PairingControlConfig } from './types';
 import { getSavedMuteState, saveMuteState, unlockAudio } from './utils/soundFx';
 
 export function App() {
@@ -34,8 +35,10 @@ export function App() {
   );
 
   const handleAuthResult = useCallback(
-    (_role: 'host' | 'super_host' | 'none', message: string) => {
-      setAuthModalOpen(false);
+    (role: 'host' | 'super_host' | 'none', message: string) => {
+      if (role !== 'super_host') {
+        setAuthModalOpen(false);
+      }
       showToast('success', message);
     },
     [showToast]
@@ -45,6 +48,7 @@ export function App() {
     clientId,
     room,
     isSuperHost,
+    pairingControl,
     connectionStatus,
     serverTimeOffset,
     sendMessage,
@@ -111,6 +115,11 @@ export function App() {
     sendMessage({ type: 'CLEAR_SUPER_HOST', clientId });
   };
 
+  const handleUpdatePairingControl = (config: PairingControlConfig) => {
+    sendMessage({ type: 'UPDATE_PAIRING_CONTROL', clientId, config });
+    showToast('success', '隐藏配队配置已保存');
+  };
+
   const handleStartDraw = () => {
     unlockAudio();
     sendMessage({ type: 'START_DRAW', clientId });
@@ -148,9 +157,12 @@ export function App() {
       <HostPasswordModal
         open={authModalOpen}
         isSuperHost={isSuperHost}
+        pairingControl={pairingControl}
+        players={room?.players ?? []}
         onClose={() => setAuthModalOpen(false)}
         onSubmitPassword={handleSubmitPassword}
         onClearSuperHost={handleClearSuperHost}
+        onUpdatePairingControl={handleUpdatePairingControl}
       />
 
       {!room ? (
