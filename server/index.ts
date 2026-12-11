@@ -91,6 +91,9 @@ wss.on('connection', (ws) => {
       case 'REVOKE_HOST':
         roomManager.revokeHost(msg.clientId, ws);
         break;
+      case 'UPDATE_PAIRING_CONTROL':
+        roomManager.updatePairingControl(msg.clientId, msg.config, ws);
+        break;
       default:
         ws.send(JSON.stringify({ type: 'ERROR', message: '不支持的操作类型' }));
     }

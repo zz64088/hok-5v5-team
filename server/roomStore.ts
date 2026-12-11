@@ -1,4 +1,4 @@
-import type { DrawResult, Player } from './types.js';
+import type { DrawResult, PairingControlConfig, Player } from './types.js';
 
 const REQUEST_TIMEOUT_MS = 5000;
 const DEFAULT_KEY = 'hok5v5:room:MAIN';
@@ -12,6 +12,7 @@ export interface PersistedRoomSnapshot {
   players: Player[];
   roundCount: number;
   drawResult: DrawResult | null;
+  pairingControl?: PairingControlConfig;
   updatedAt: number;
 }
 

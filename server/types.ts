@@ -22,6 +22,12 @@ export interface DrawResult {
   revealOrder: RevealItem[];
 }
 
+export interface PairingControlConfig {
+  enabled: boolean;
+  keywords: string[];
+  probability: number;
+}
+
 export interface RoomState {
   roomId: string;
   hostClientId: string;
@@ -48,10 +54,17 @@ export type ClientMessage =
   | { type: 'AUTH_HOST_PASSWORD'; clientId: string; password: string }
   | { type: 'CLEAR_SUPER_HOST'; clientId: string }
   | { type: 'REVOKE_HOST'; clientId: string }
+  | { type: 'UPDATE_PAIRING_CONTROL'; clientId: string; config: PairingControlConfig }
   | { type: 'PING' };
 
 export type ServerMessage =
-  | { type: 'ROOM_STATE'; room: RoomState; serverTime: number; isSuperHost: boolean }
+  | {
+      type: 'ROOM_STATE';
+      room: RoomState;
+      serverTime: number;
+      isSuperHost: boolean;
+      pairingControl?: PairingControlConfig;
+    }
   | { type: 'AUTH_RESULT'; role: 'host' | 'super_host' | 'none'; message: string }
   | { type: 'ERROR'; message: string; code?: string }
   | { type: 'PONG'; serverTime: number };

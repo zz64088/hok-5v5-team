@@ -1,7 +1,14 @@
 import crypto from 'node:crypto';
 import type { WebSocket } from 'ws';
 import { RoomStore, type PersistedRoomSnapshot } from './roomStore.js';
-import type { DrawResult, Player, RevealItem, RoomState, ServerMessage } from './types.js';
+import type {
+  DrawResult,
+  PairingControlConfig,
+  Player,
+  RevealItem,
+  RoomState,
+  ServerMessage,
+} from './types.js';
 
 const MAIN_ROOM_ID = 'MAIN';
 const MAX_PLAYERS = 10;
@@ -18,9 +25,18 @@ interface InternalRoom {
   players: Player[];
   roundCount: number;
   drawResult: DrawResult | null;
+  pairingControl: PairingControlConfig;
   updatedAt: number;
   sockets: Map<WebSocket, string>; // ws -> clientId
   drawTimer: NodeJS.Timeout | null;
+}
+
+function createDefaultPairingControl(): PairingControlConfig {
+  return {
+    enabled: false,
+    keywords: [],
+    probability: 100,
+  };
 }
 
 export class RoomManager {
@@ -38,9 +54,34 @@ export class RoomManager {
       players: [],
       roundCount: 0,
       drawResult: null,
+      pairingControl: createDefaultPairingControl(),
       updatedAt: Date.now(),
       sockets: new Map(),
       drawTimer: null,
+    };
+  }
+
+  private sanitizePairingControl(raw?: Partial<PairingControlConfig>): PairingControlConfig {
+    const enabled = Boolean(raw?.enabled);
+    const rawKeywords = Array.isArray(raw?.keywords) ? raw.keywords : [];
+    const keywords: string[] = [];
+    for (const item of rawKeywords) {
+      if (typeof item !== 'string') continue;
+      const trimmed = [...item.trim()].slice(0, 12).join('');
+      if (!trimmed) continue;
+      keywords.push(trimmed);
+      if (keywords.length >= 3) break;
+    }
+
+    let probability = 100;
+    if (typeof raw?.probability === 'number' && Number.isFinite(raw.probability)) {
+      probability = Math.max(0, Math.min(100, Math.round(raw.probability)));
+    }
+
+    return {
+      enabled,
+      keywords,
+      probability,
     };
   }
 
@@ -78,6 +119,7 @@ export class RoomManager {
     this.room.roundCount = snap.roundCount;
     this.room.drawResult = status === 'result' ? drawResult : null;
     this.room.status = status;
+    this.room.pairingControl = this.sanitizePairingControl(snap.pairingControl);
     this.room.updatedAt = typeof snap.updatedAt === 'number' ? snap.updatedAt : Date.now();
     this.hydrated = true;
 
@@ -104,6 +146,11 @@ export class RoomManager {
             revealOrder: room.drawResult.revealOrder.map((r) => ({ ...r })),
           }
         : null,
+      pairingControl: {
+        enabled: room.pairingControl.enabled,
+        keywords: [...room.pairingControl.keywords],
+        probability: room.pairingControl.probability,
+      },
       updatedAt: room.updatedAt,
     };
   }
@@ -207,13 +254,23 @@ export class RoomManager {
     const serverTime = Date.now();
     for (const [ws, wsClientId] of this.room.sockets.entries()) {
       if (ws.readyState === ws.OPEN) {
+        const isSuper = Boolean(
+          this.room.superHostClientId && wsClientId === this.room.superHostClientId
+        );
         const payload: ServerMessage = {
           type: 'ROOM_STATE',
           room: state,
           serverTime,
-          isSuperHost: Boolean(
-            this.room.superHostClientId && wsClientId === this.room.superHostClientId
-          ),
+          isSuperHost: isSuper,
+          ...(isSuper
+            ? {
+                pairingControl: {
+                  enabled: this.room.pairingControl.enabled,
+                  keywords: [...this.room.pairingControl.keywords],
+                  probability: this.room.pairingControl.probability,
+                },
+              }
+            : {}),
         };
         ws.send(JSON.stringify(payload));
       }
@@ -241,6 +298,59 @@ export class RoomManager {
     return arr;
   }
 
+  private buildTeams(): { blueTeam: Player[]; redTeam: Player[] } {
+    const { players, pairingControl } = this.room;
+
+    if (
+      pairingControl.enabled &&
+      pairingControl.keywords.length >= 2 &&
+      pairingControl.probability > 0
+    ) {
+      const pickedIds = new Set<string>();
+      const boundPlayers: Player[] = [];
+
+      for (const kw of pairingControl.keywords.slice(0, 3)) {
+        const lowerKw = kw.toLowerCase();
+        const candidates = players.filter(
+          (p) => !pickedIds.has(p.id) && p.name.toLowerCase().includes(lowerKw)
+        );
+        if (candidates.length > 0) {
+          const chosen = candidates[crypto.randomInt(0, candidates.length)];
+          pickedIds.add(chosen.id);
+          boundPlayers.push(chosen);
+        }
+        if (boundPlayers.length >= 3) break;
+      }
+
+      const hit =
+        boundPlayers.length >= 2 &&
+        (pairingControl.probability >= 100 ||
+          crypto.randomInt(0, 100) < pairingControl.probability);
+
+      if (hit) {
+        const remaining = this.fisherYatesShuffle(
+          players.filter((p) => !pickedIds.has(p.id))
+        );
+        const needForTarget = 5 - boundPlayers.length;
+        const targetTeam = this.fisherYatesShuffle([
+          ...boundPlayers,
+          ...remaining.slice(0, needForTarget),
+        ]);
+        const otherTeam = this.fisherYatesShuffle(remaining.slice(needForTarget));
+        const targetIsBlue = crypto.randomInt(0, 2) === 0;
+        return targetIsBlue
+          ? { blueTeam: targetTeam, redTeam: otherTeam }
+          : { blueTeam: otherTeam, redTeam: targetTeam };
+      }
+    }
+
+    const shuffled = this.fisherYatesShuffle(players);
+    return {
+      blueTeam: shuffled.slice(0, 5),
+      redTeam: shuffled.slice(5, 10),
+    };
+  }
+
   private executeDraw(): void {
     const room = this.room;
     if (room.drawTimer) {
@@ -248,9 +358,7 @@ export class RoomManager {
       room.drawTimer = null;
     }
 
-    const shuffled = this.fisherYatesShuffle(room.players);
-    const blueTeam = shuffled.slice(0, 5);
-    const redTeam = shuffled.slice(5, 10);
+    const { blueTeam, redTeam } = this.buildTeams();
 
     const revealOrder: RevealItem[] = [];
     for (let i = 0; i < 5; i++) {
@@ -381,6 +489,21 @@ export class RoomManager {
       return;
     }
     this.room.hostClientId = '';
+    this.room.updatedAt = Date.now();
+    this.broadcastRoom();
+    this.persist();
+  }
+
+  public updatePairingControl(
+    clientId: string,
+    config: PairingControlConfig,
+    ws: WebSocket
+  ): void {
+    if (!clientId || clientId !== this.room.superHostClientId) {
+      this.sendError(ws, '权限不足');
+      return;
+    }
+    this.room.pairingControl = this.sanitizePairingControl(config);
     this.room.updatedAt = Date.now();
     this.broadcastRoom();
     this.persist();
