@@ -4,6 +4,8 @@ import { RoomStore, type PersistedRoomSnapshot } from './roomStore.js';
 import type {
   DrawResult,
   PairingControlConfig,
+  PairingRule,
+  PairingRuleMode,
   Player,
   RevealItem,
   RoomState,
@@ -13,6 +15,25 @@ import type {
 const MAIN_ROOM_ID = 'MAIN';
 const MAX_PLAYERS = 10;
 const DRAW_DURATION_MS = 3800;
+const MAX_PAIRING_RULES = 10;
+const MAX_RULE_GROUP_SIZE = 5;
+
+// 预计算 10 人分成 5 蓝 + 5 红的全部 C(10, 5) = 252 种位掩码（bit i = 1 表示玩家 i 在蓝队）
+const ALL_FIVE_OF_TEN_MASKS: readonly number[] = (() => {
+  const masks: number[] = [];
+  for (let mask = 0; mask < 1 << MAX_PLAYERS; mask++) {
+    let bits = 0;
+    let x = mask;
+    while (x > 0) {
+      x &= x - 1;
+      bits += 1;
+    }
+    if (bits === 5) {
+      masks.push(mask);
+    }
+  }
+  return masks;
+})();
 
 const BACKUP_PASSWORD = (process.env.HOST_BACKUP_PASSWORD || '6666').trim();
 const MASTER_PASSWORD = (process.env.HOST_MASTER_PASSWORD || '888888').trim();
@@ -55,9 +76,39 @@ interface InternalRoom {
 function createDefaultPairingControl(): PairingControlConfig {
   return {
     enabled: false,
-    keywords: [],
-    probability: 100,
+    rules: [],
   };
+}
+
+function clonePairingControl(config: PairingControlConfig): PairingControlConfig {
+  return {
+    enabled: config.enabled,
+    rules: config.rules.map((rule) => ({
+      id: rule.id,
+      mode: rule.mode,
+      enabled: rule.enabled,
+      probability: rule.probability,
+      groupA: [...rule.groupA],
+      groupB: [...rule.groupB],
+    })),
+  };
+}
+
+function sanitizeTermList(raw: unknown, excludeLower?: Set<string>): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>(excludeLower ? [...excludeLower] : []);
+  const result: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = [...item.trim()].slice(0, 12).join('');
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    result.push(trimmed);
+    if (result.length >= MAX_RULE_GROUP_SIZE) break;
+  }
+  return result;
 }
 
 export class RoomManager {
@@ -83,28 +134,80 @@ export class RoomManager {
     };
   }
 
-  private sanitizePairingControl(raw?: Partial<PairingControlConfig>): PairingControlConfig {
-    const enabled = Boolean(raw?.enabled);
-    const rawKeywords = Array.isArray(raw?.keywords) ? raw.keywords : [];
-    const keywords: string[] = [];
-    for (const item of rawKeywords) {
-      if (typeof item !== 'string') continue;
-      const trimmed = [...item.trim()].slice(0, 12).join('');
-      if (!trimmed) continue;
-      keywords.push(trimmed);
-      if (keywords.length >= 3) break;
+  private sanitizePairingControl(raw?: unknown): PairingControlConfig {
+    if (!raw || typeof raw !== 'object') {
+      return createDefaultPairingControl();
+    }
+    const obj = raw as Record<string, unknown>;
+    const enabled = Boolean(obj.enabled);
+
+    // 新版多规则结构
+    if (Array.isArray(obj.rules)) {
+      const rules: PairingRule[] = [];
+      const usedIds = new Set<string>();
+
+      for (let i = 0; i < obj.rules.length; i++) {
+        const item = obj.rules[i];
+        if (!item || typeof item !== 'object') continue;
+        const r = item as Record<string, unknown>;
+
+        const rawId = typeof r.id === 'string' ? r.id.trim().slice(0, 40) : '';
+        let id = rawId || `rule_${i + 1}`;
+        while (usedIds.has(id)) {
+          id = `${id}_${rules.length + 1}`;
+        }
+        usedIds.add(id);
+
+        const mode: PairingRuleMode = r.mode === 'apart' ? 'apart' : 'same';
+        const ruleEnabled = r.enabled !== undefined ? Boolean(r.enabled) : true;
+        let probability = 100;
+        if (typeof r.probability === 'number' && Number.isFinite(r.probability)) {
+          probability = Math.max(0, Math.min(100, Math.round(r.probability)));
+        }
+
+        const groupA = sanitizeTermList(r.groupA);
+        const groupALower = new Set(groupA.map((t) => t.toLowerCase()));
+        const groupB = mode === 'apart' ? sanitizeTermList(r.groupB, groupALower) : [];
+
+        rules.push({
+          id,
+          mode,
+          enabled: ruleEnabled,
+          probability,
+          groupA,
+          groupB,
+        });
+
+        if (rules.length >= MAX_PAIRING_RULES) break;
+      }
+
+      return { enabled, rules };
     }
 
-    let probability = 100;
-    if (typeof raw?.probability === 'number' && Number.isFinite(raw.probability)) {
-      probability = Math.max(0, Math.min(100, Math.round(raw.probability)));
+    // 向下兼容旧版 Upstash 快照：{ enabled, keywords, probability }
+    if (Array.isArray(obj.keywords)) {
+      const legacyKeywords = sanitizeTermList(obj.keywords);
+      let probability = 100;
+      if (typeof obj.probability === 'number' && Number.isFinite(obj.probability)) {
+        probability = Math.max(0, Math.min(100, Math.round(obj.probability)));
+      }
+      const rules: PairingRule[] =
+        legacyKeywords.length > 0
+          ? [
+              {
+                id: 'legacy_rule_1',
+                mode: 'same',
+                enabled: true,
+                probability,
+                groupA: legacyKeywords,
+                groupB: [],
+              },
+            ]
+          : [];
+      return { enabled, rules };
     }
 
-    return {
-      enabled,
-      keywords,
-      probability,
-    };
+    return { enabled, rules: [] };
   }
 
   public async init(): Promise<void> {
@@ -168,11 +271,7 @@ export class RoomManager {
             revealOrder: room.drawResult.revealOrder.map((r) => ({ ...r })),
           }
         : null,
-      pairingControl: {
-        enabled: room.pairingControl.enabled,
-        keywords: [...room.pairingControl.keywords],
-        probability: room.pairingControl.probability,
-      },
+      pairingControl: clonePairingControl(room.pairingControl),
       updatedAt: room.updatedAt,
     };
   }
@@ -321,11 +420,7 @@ export class RoomManager {
           isSuperHost: isSuper,
           ...(isSuper
             ? {
-                pairingControl: {
-                  enabled: this.room.pairingControl.enabled,
-                  keywords: [...this.room.pairingControl.keywords],
-                  probability: this.room.pairingControl.probability,
-                },
+                pairingControl: clonePairingControl(this.room.pairingControl),
               }
             : {}),
         };
@@ -355,49 +450,133 @@ export class RoomManager {
     return arr;
   }
 
+  private resolveRuleIndices(
+    rule: PairingRule,
+    players: Player[]
+  ): { indicesA: number[]; indicesB: number[] } {
+    const used = new Set<number>();
+    const indicesA: number[] = [];
+    const indicesB: number[] = [];
+    const unresolvedA: string[] = [];
+    const unresolvedB: string[] = [];
+
+    const tryExact = (terms: string[], out: number[], unresolved: string[]): void => {
+      for (const term of terms) {
+        const lower = term.toLowerCase();
+        const exactIdx = players.findIndex(
+          (p, idx) => !used.has(idx) && p.name.toLowerCase() === lower
+        );
+        if (exactIdx !== -1) {
+          used.add(exactIdx);
+          out.push(exactIdx);
+        } else {
+          unresolved.push(term);
+        }
+      }
+    };
+
+    const trySubstring = (terms: string[], out: number[]): void => {
+      for (const term of terms) {
+        const lower = term.toLowerCase();
+        const candidates: number[] = [];
+        for (let idx = 0; idx < players.length; idx++) {
+          if (!used.has(idx) && players[idx].name.toLowerCase().includes(lower)) {
+            candidates.push(idx);
+          }
+        }
+        if (candidates.length > 0) {
+          const chosen = candidates[crypto.randomInt(0, candidates.length)];
+          used.add(chosen);
+          out.push(chosen);
+        }
+      }
+    };
+
+    // 先完成 A/B 两边的精确昵称匹配，避免精确目标被另一方的模糊词抢占
+    tryExact(rule.groupA, indicesA, unresolvedA);
+    if (rule.mode === 'apart') {
+      tryExact(rule.groupB, indicesB, unresolvedB);
+    }
+
+    // 再对剩余词条进行子串包含匹配
+    trySubstring(unresolvedA, indicesA);
+    if (rule.mode === 'apart') {
+      trySubstring(unresolvedB, indicesB);
+    }
+
+    return { indicesA, indicesB };
+  }
+
   private buildTeams(): { blueTeam: Player[]; redTeam: Player[] } {
     const { players, pairingControl } = this.room;
 
     if (
+      players.length === MAX_PLAYERS &&
       pairingControl.enabled &&
-      pairingControl.keywords.length >= 2 &&
-      pairingControl.probability > 0
+      pairingControl.rules.length > 0
     ) {
-      const pickedIds = new Set<string>();
-      const boundPlayers: Player[] = [];
+      let validMasks: number[] = [...ALL_FIVE_OF_TEN_MASKS];
 
-      for (const kw of pairingControl.keywords.slice(0, 3)) {
-        const lowerKw = kw.toLowerCase();
-        const candidates = players.filter(
-          (p) => !pickedIds.has(p.id) && p.name.toLowerCase().includes(lowerKw)
-        );
-        if (candidates.length > 0) {
-          const chosen = candidates[crypto.randomInt(0, candidates.length)];
-          pickedIds.add(chosen.id);
-          boundPlayers.push(chosen);
+      for (const rule of pairingControl.rules) {
+        if (!rule.enabled || rule.probability <= 0) continue;
+
+        const triggered =
+          rule.probability >= 100 || crypto.randomInt(0, 100) < rule.probability;
+        if (!triggered) continue;
+
+        const { indicesA, indicesB } = this.resolveRuleIndices(rule, players);
+
+        if (rule.mode === 'same') {
+          if (indicesA.length < 2 || indicesA.length > MAX_RULE_GROUP_SIZE) continue;
+          let aMask = 0;
+          for (const idx of indicesA) aMask |= 1 << idx;
+
+          const nextMasks = validMasks.filter(
+            (mask) => (mask & aMask) === aMask || (mask & aMask) === 0
+          );
+          if (nextMasks.length > 0) {
+            validMasks = nextMasks;
+          }
+        } else {
+          if (
+            indicesA.length < 1 ||
+            indicesB.length < 1 ||
+            indicesA.length > MAX_RULE_GROUP_SIZE ||
+            indicesB.length > MAX_RULE_GROUP_SIZE
+          ) {
+            continue;
+          }
+          let aMask = 0;
+          for (const idx of indicesA) aMask |= 1 << idx;
+          let bMask = 0;
+          for (const idx of indicesB) bMask |= 1 << idx;
+
+          const nextMasks = validMasks.filter(
+            (mask) =>
+              ((mask & aMask) === aMask && (mask & bMask) === 0) ||
+              ((mask & aMask) === 0 && (mask & bMask) === bMask)
+          );
+          if (nextMasks.length > 0) {
+            validMasks = nextMasks;
+          }
         }
-        if (boundPlayers.length >= 3) break;
       }
 
-      const hit =
-        boundPlayers.length >= 2 &&
-        (pairingControl.probability >= 100 ||
-          crypto.randomInt(0, 100) < pairingControl.probability);
-
-      if (hit) {
-        const remaining = this.fisherYatesShuffle(
-          players.filter((p) => !pickedIds.has(p.id))
-        );
-        const needForTarget = 5 - boundPlayers.length;
-        const targetTeam = this.fisherYatesShuffle([
-          ...boundPlayers,
-          ...remaining.slice(0, needForTarget),
-        ]);
-        const otherTeam = this.fisherYatesShuffle(remaining.slice(needForTarget));
-        const targetIsBlue = crypto.randomInt(0, 2) === 0;
-        return targetIsBlue
-          ? { blueTeam: targetTeam, redTeam: otherTeam }
-          : { blueTeam: otherTeam, redTeam: targetTeam };
+      if (validMasks.length > 0) {
+        const chosenMask = validMasks[crypto.randomInt(0, validMasks.length)];
+        const blueRaw: Player[] = [];
+        const redRaw: Player[] = [];
+        for (let idx = 0; idx < players.length; idx++) {
+          if ((chosenMask & (1 << idx)) !== 0) {
+            blueRaw.push(players[idx]);
+          } else {
+            redRaw.push(players[idx]);
+          }
+        }
+        return {
+          blueTeam: this.fisherYatesShuffle(blueRaw),
+          redTeam: this.fisherYatesShuffle(redRaw),
+        };
       }
     }
 
@@ -606,11 +785,7 @@ export class RoomManager {
     this.send(ws, {
       type: 'PAIRING_CONTROL_SAVED',
       message: '隐藏配队配置已保存',
-      pairingControl: {
-        enabled: this.room.pairingControl.enabled,
-        keywords: [...this.room.pairingControl.keywords],
-        probability: this.room.pairingControl.probability,
-      },
+      pairingControl: clonePairingControl(this.room.pairingControl),
     });
     this.broadcastRoom();
     this.persist();
