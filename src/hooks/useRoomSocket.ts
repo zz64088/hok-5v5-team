@@ -5,8 +5,7 @@ const CLIENT_ID_KEY = 'hok_5v5_client_id';
 const NICKNAME_KEY = 'hok_5v5_nickname';
 const DEFAULT_PAIRING_CONTROL: PairingControlConfig = {
   enabled: false,
-  keywords: [],
-  probability: 100,
+  rules: [],
 };
 
 function createClientId(): string {
