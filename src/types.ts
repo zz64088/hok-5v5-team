@@ -22,10 +22,20 @@ export interface DrawResult {
   revealOrder: RevealItem[];
 }
 
+export type PairingRuleMode = 'same' | 'apart';
+
+export interface PairingRule {
+  id: string;
+  mode: PairingRuleMode;
+  enabled: boolean;
+  probability: number;
+  groupA: string[];
+  groupB: string[];
+}
+
 export interface PairingControlConfig {
   enabled: boolean;
-  keywords: string[];
-  probability: number;
+  rules: PairingRule[];
 }
 
 export interface RoomState {
