@@ -1,406 +1,387 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ClientMessage, VoicePeerState, VoiceSignalPayload } from '../types';
+import type { ClientMessage } from '../types';
+import type { ConnectionStatus } from './useRoomSocket';
 
-const ICE_SERVERS: RTCIceServer[] = [
-  { urls: 'stun:stun.qq.com:3478' },
-  { urls: 'stun:stun.miwifi.com:3478' },
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-];
+const TARGET_SAMPLE_RATE = 16000;
+const BASE_VAD_THRESHOLD = 0.012;
+const VAD_HANGOVER_MS = 300;
+const JITTER_BUFFER_SEC = 0.065;
+const SPEAKING_HOLD_MS = 380;
+const REMOTE_DUCKING_WINDOW_MS = 420;
+const HOWLING_COOLDOWN_MS = 900;
 
-interface PeerEntry {
-  pc: RTCPeerConnection;
-  audioEl: HTMLAudioElement | null;
-  pendingIce: RTCIceCandidateInit[];
-  remoteAnalyser: AnalyserNode | null;
-  remoteSource: MediaStreamAudioSourceNode | null;
+// 标准 ITU-T G.711 μ-law 编码：将 [-1, 1] Float32 压缩为 1 字节
+function encodeMuLawSample(sample: number): number {
+  const clamped = Math.max(-1, Math.min(1, sample));
+  let pcm = Math.round(clamped * 32767);
+  let sign = 0;
+  if (pcm < 0) {
+    sign = 0x80;
+    pcm = -pcm;
+  }
+  if (pcm > 32635) pcm = 32635;
+  pcm += 0x84;
+
+  let exponent = 7;
+  for (let expMask = 0x4000; (pcm & expMask) === 0 && exponent > 0; expMask >>= 1) {
+    exponent--;
+  }
+  const mantissa = (pcm >> (exponent + 3)) & 0x0f;
+  return (~(sign | (exponent << 4) | mantissa)) & 0xff;
 }
+
+// 预计算 256 项 G.711 μ-law 解码查找表
+const MULAW_DECODE_TABLE = (() => {
+  const table = new Float32Array(256);
+  for (let i = 0; i < 256; i++) {
+    const mu = (~i) & 0xff;
+    const sign = mu & 0x80;
+    const exponent = (mu >> 4) & 0x07;
+    const mantissa = mu & 0x0f;
+    let t = ((mantissa << 3) + 0x84) << exponent;
+    t -= 0x84;
+    table[i] = (sign !== 0 ? -t : t) / 32768;
+  }
+  return table;
+})();
+
+function downsampleLinear(
+  input: Float32Array,
+  fromRate: number,
+  toRate: number
+): Float32Array {
+  if (fromRate === toRate) return input;
+  const ratio = fromRate / toRate;
+  const outLength = Math.max(1, Math.floor(input.length / ratio));
+  const out = new Float32Array(outLength);
+  for (let i = 0; i < outLength; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = input[idx] ?? 0;
+    const s1 = input[Math.min(idx + 1, input.length - 1)] ?? s0;
+    out[i] = s0 + (s1 - s0) * frac;
+  }
+  return out;
+}
+
+/**
+ * 轻量软件 DSP 啸叫检测：
+ * 近距离两台手机外放形成声学正反馈时，波形呈现「高能量 + 低波峰因数（近似单频纯音）+ 集中高频过零率」。
+ */
+function detectHowlingRisk(samples: Float32Array, sampleRate: number, rms: number, peak: number): boolean {
+  if (rms < 0.14 || peak < 0.25) return false;
+  // 纯正弦波波峰因数约 1.414，正常人声通常 > 2.6；低于 1.95 高度疑似纯音啸叫/削波炸麦
+  const crestFactor = peak / Math.max(1e-6, rms);
+  if (crestFactor > 2.05) return false;
+
+  // 估算主频（过零率法）：啸叫通常集中在 500Hz ~ 3800Hz
+  let zeroCrossings = 0;
+  for (let i = 1; i < samples.length; i++) {
+    if ((samples[i - 1] >= 0 && samples[i] < 0) || (samples[i - 1] < 0 && samples[i] >= 0)) {
+      zeroCrossings++;
+    }
+  }
+  const estFreq = (zeroCrossings * sampleRate) / (2 * samples.length);
+  return estFreq >= 450 && estFreq <= 3900;
+}
+
+function createAudioCtx(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  const Ctx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!Ctx) return null;
+  try {
+    return new Ctx();
+  } catch {
+    return null;
+  }
+}
+
+function primeSilentFrame(ctx: AudioContext): void {
+  try {
+    const buf = ctx.createBuffer(1, 1, 22050);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    src.start(0);
+  } catch {
+    // ignore
+  }
+}
+
+const textDecoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
 
 interface UseVoiceChatOptions {
   clientId: string;
   selfPeerId: string;
-  voicePeers: VoicePeerState[];
+  connectionStatus: ConnectionStatus;
   sendMessage: (msg: ClientMessage) => void;
+  sendBinary: (data: ArrayBuffer | Uint8Array) => void;
   onToast: (type: 'success' | 'error', message: string) => void;
 }
 
+/**
+ * 专业降噪 + 防近距离啸叫炸麦实时语音引擎：
+ * 1. 硬件 AEC 回声消除 + NS 降噪 + AGC 自动增益；
+ * 2. 采集侧：120Hz 高通（切喷麦/空调嗡声）+ 3.6kHz 低通（切嘶嘶底噪与高频啸叫源）+ 硬限幅压限器；
+ * 3. 软件 DSP：自适应底噪跟踪噪声门、远端播音反回声压制（防双机近距离循环啸叫）、纯音啸叫自动掐断与软限幅防炸麦；
+ * 4. 播音侧：人声带通 + 硬限幅器防刺耳 + 65ms 抗抖动多人混音。
+ */
 export function useVoiceChat({
   clientId,
   selfPeerId,
-  voicePeers,
+  connectionStatus,
   sendMessage,
+  sendBinary,
   onToast,
 }: UseVoiceChatOptions) {
   const [micOn, setMicOn] = useState(false);
   const [speakerOn, setSpeakerOn] = useState(false);
   const [micBusy, setMicBusy] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
   const [speakingPeerIds, setSpeakingPeerIds] = useState<string[]>([]);
 
   const micOnRef = useRef(false);
   const speakerOnRef = useRef(false);
   const selfPeerIdRef = useRef(selfPeerId);
-  const localStreamRef = useRef<MediaStream | null>(null);
-  const peersRef = useRef<Map<string, PeerEntry>>(new Map());
-  const meterCtxRef = useRef<AudioContext | null>(null);
-  const localAnalyserRef = useRef<AnalyserNode | null>(null);
-  const localSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+
+  const playCtxRef = useRef<AudioContext | null>(null);
+  const playInputNodeRef = useRef<GainNode | null>(null);
+  const peerScheduleRef = useRef<Map<string, number>>(new Map());
+  const speakingUntilRef = useRef<Map<string, number>>(new Map());
+  // 记录远端语音最近活跃时间，用于双机近距离时的自动反回声压制（Ducking）
+  const lastRemotePlaybackMsRef = useRef<number>(0);
+
+  const captureStreamRef = useRef<MediaStream | null>(null);
+  const captureCtxRef = useRef<AudioContext | null>(null);
+  const captureNodesRef = useRef<AudioNode[]>([]);
+  const captureProcessorRef = useRef<ScriptProcessorNode | null>(null);
+
+  // 软件 DSP 动态状态
+  const noiseFloorRef = useRef<number>(0.005);
+  const lastVoiceActiveMsRef = useRef<number>(0);
+  const prevGateOpenRef = useRef<boolean>(false);
+  const howlingStreakRef = useRef<number>(0);
+  const howlingSuppressedUntilRef = useRef<number>(0);
 
   micOnRef.current = micOn;
   speakerOnRef.current = speakerOn;
   selfPeerIdRef.current = selfPeerId;
 
-  const ensureMeterContext = useCallback((): AudioContext | null => {
-    if (typeof window === 'undefined') return null;
-    const Ctx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!Ctx) return null;
-    if (!meterCtxRef.current) {
-      try {
-        meterCtxRef.current = new Ctx();
-      } catch {
-        return null;
-      }
+  const ensurePlaybackEngine = useCallback((): {
+    ctx: AudioContext;
+    input: GainNode;
+  } | null => {
+    if (!playCtxRef.current) {
+      const ctx = createAudioCtx();
+      if (!ctx) return null;
+
+      // 播音侧人声净化 + 防炸麦砖墙限幅管线
+      const inputGain = ctx.createGain();
+      inputGain.gain.setValueAtTime(0.88, ctx.currentTime);
+
+      const highpass = ctx.createBiquadFilter();
+      highpass.type = 'highpass';
+      highpass.frequency.setValueAtTime(120, ctx.currentTime);
+      highpass.Q.setValueAtTime(0.707, ctx.currentTime);
+
+      const lowpass = ctx.createBiquadFilter();
+      lowpass.type = 'lowpass';
+      lowpass.frequency.setValueAtTime(3600, ctx.currentTime);
+      lowpass.Q.setValueAtTime(0.707, ctx.currentTime);
+
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.setValueAtTime(-12, ctx.currentTime);
+      limiter.knee.setValueAtTime(8, ctx.currentTime);
+      limiter.ratio.setValueAtTime(16, ctx.currentTime);
+      limiter.attack.setValueAtTime(0.001, ctx.currentTime);
+      limiter.release.setValueAtTime(0.12, ctx.currentTime);
+
+      const safetyOut = ctx.createGain();
+      safetyOut.gain.setValueAtTime(0.92, ctx.currentTime);
+
+      inputGain.connect(highpass);
+      highpass.connect(lowpass);
+      lowpass.connect(limiter);
+      limiter.connect(safetyOut);
+      safetyOut.connect(ctx.destination);
+
+      playCtxRef.current = ctx;
+      playInputNodeRef.current = inputGain;
     }
-    if (meterCtxRef.current.state === 'suspended') {
-      meterCtxRef.current.resume().catch(() => {});
+
+    const ctx = playCtxRef.current;
+    const input = playInputNodeRef.current;
+    if (!ctx || !input) return null;
+
+    if (ctx.state !== 'running') {
+      ctx
+        .resume()
+        .then(() => primeSilentFrame(ctx))
+        .catch(() => {});
     }
-    return meterCtxRef.current;
+    return { ctx, input };
   }, []);
 
-  const closePeer = useCallback((peerId: string) => {
-    const entry = peersRef.current.get(peerId);
-    if (!entry) return;
-    peersRef.current.delete(peerId);
+  const stopCapture = useCallback(() => {
     try {
-      entry.remoteSource?.disconnect();
-      entry.remoteAnalyser?.disconnect();
-    } catch {
-      // ignore
-    }
-    if (entry.audioEl) {
-      entry.audioEl.pause();
-      entry.audioEl.srcObject = null;
-      entry.audioEl.remove();
-    }
-    try {
-      entry.pc.onicecandidate = null;
-      entry.pc.ontrack = null;
-      entry.pc.onconnectionstatechange = null;
-      entry.pc.close();
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  const closeAllPeers = useCallback(() => {
-    for (const pid of [...peersRef.current.keys()]) {
-      closePeer(pid);
-    }
-  }, [closePeer]);
-
-  const stopLocalMic = useCallback(() => {
-    try {
-      localSourceRef.current?.disconnect();
-      localAnalyserRef.current?.disconnect();
-    } catch {
-      // ignore
-    }
-    localSourceRef.current = null;
-    localAnalyserRef.current = null;
-
-    if (localStreamRef.current) {
-      for (const track of localStreamRef.current.getTracks()) {
-        track.stop();
+      if (captureProcessorRef.current) {
+        captureProcessorRef.current.onaudioprocess = null;
       }
-      localStreamRef.current = null;
-    }
-  }, []);
-
-  const createPeerConnection = useCallback(
-    (remotePeerId: string): PeerEntry => {
-      const existing = peersRef.current.get(remotePeerId);
-      if (existing) return existing;
-
-      const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
-      const entry: PeerEntry = {
-        pc,
-        audioEl: null,
-        pendingIce: [],
-        remoteAnalyser: null,
-        remoteSource: null,
-      };
-      peersRef.current.set(remotePeerId, entry);
-
-      // 若本端已开麦，附上麦克风音轨；否则仅设置 recvonly 以便接收远端音频
-      if (localStreamRef.current) {
-        for (const track of localStreamRef.current.getAudioTracks()) {
-          pc.addTrack(track, localStreamRef.current);
-        }
-      } else {
+      for (const node of captureNodesRef.current) {
         try {
-          pc.addTransceiver('audio', { direction: 'recvonly' });
-        } catch {
-          // 兼容旧版浏览器
-        }
-      }
-
-      pc.onicecandidate = (ev) => {
-        if (ev.candidate) {
-          sendMessage({
-            type: 'VOICE_SIGNAL',
-            clientId,
-            targetPeerId: remotePeerId,
-            signal: {
-              kind: 'ice',
-              candidate: ev.candidate.candidate,
-              sdpMid: ev.candidate.sdpMid,
-              sdpMLineIndex: ev.candidate.sdpMLineIndex,
-            },
-          });
-        }
-      };
-
-      pc.ontrack = (ev) => {
-        const stream = ev.streams[0] || new MediaStream([ev.track]);
-        let audio = entry.audioEl;
-        if (!audio) {
-          audio = document.createElement('audio');
-          audio.autoplay = true;
-          audio.setAttribute('playsinline', 'true');
-          audio.style.display = 'none';
-          document.body.appendChild(audio);
-          entry.audioEl = audio;
-        }
-        audio.srcObject = stream;
-        audio.muted = !speakerOnRef.current;
-        if (speakerOnRef.current) {
-          audio.play().catch(() => {});
-        }
-
-        // 挂载远端音量分析器，用于显示谁正在说话
-        const ctx = ensureMeterContext();
-        if (ctx && !entry.remoteAnalyser) {
-          try {
-            const src = ctx.createMediaStreamSource(stream);
-            const analyser = ctx.createAnalyser();
-            analyser.fftSize = 256;
-            src.connect(analyser);
-            entry.remoteSource = src;
-            entry.remoteAnalyser = analyser;
-          } catch {
-            // ignore
-          }
-        }
-      };
-
-      pc.onconnectionstatechange = () => {
-        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-          closePeer(remotePeerId);
-        }
-      };
-
-      return entry;
-    },
-    [clientId, sendMessage, ensureMeterContext, closePeer]
-  );
-
-  const sendOfferTo = useCallback(
-    async (remotePeerId: string) => {
-      const entry = createPeerConnection(remotePeerId);
-      try {
-        const offer = await entry.pc.createOffer({ offerToReceiveAudio: true });
-        await entry.pc.setLocalDescription(offer);
-        if (offer.sdp) {
-          sendMessage({
-            type: 'VOICE_SIGNAL',
-            clientId,
-            targetPeerId: remotePeerId,
-            signal: { kind: 'offer', sdp: offer.sdp },
-          });
-        }
-      } catch {
-        // 忽略并发协商中的瞬态错误
-      }
-    },
-    [clientId, createPeerConnection, sendMessage]
-  );
-
-  // 接收来自服务端的点对点 WebRTC 信令
-  const handleVoiceSignal = useCallback(
-    async (fromPeerId: string, signal: VoiceSignalPayload) => {
-      if (!micOnRef.current && !speakerOnRef.current) return;
-      if (!fromPeerId || fromPeerId === selfPeerIdRef.current) return;
-
-      if (signal.kind === 'offer') {
-        const entry = createPeerConnection(fromPeerId);
-        try {
-          if (entry.pc.signalingState !== 'stable') {
-            await Promise.all([
-              entry.pc.setLocalDescription({ type: 'rollback' } as RTCSessionDescriptionInit),
-              entry.pc.setRemoteDescription({ type: 'offer', sdp: signal.sdp }),
-            ]);
-          } else {
-            await entry.pc.setRemoteDescription({ type: 'offer', sdp: signal.sdp });
-          }
-          for (const ice of entry.pendingIce.splice(0)) {
-            await entry.pc.addIceCandidate(ice).catch(() => {});
-          }
-          const answer = await entry.pc.createAnswer();
-          await entry.pc.setLocalDescription(answer);
-          if (answer.sdp) {
-            sendMessage({
-              type: 'VOICE_SIGNAL',
-              clientId,
-              targetPeerId: fromPeerId,
-              signal: { kind: 'answer', sdp: answer.sdp },
-            });
-          }
-        } catch {
-          // ignore negotiation error
-        }
-      } else if (signal.kind === 'answer') {
-        const entry = peersRef.current.get(fromPeerId);
-        if (!entry) return;
-        try {
-          if (entry.pc.signalingState === 'have-local-offer') {
-            await entry.pc.setRemoteDescription({ type: 'answer', sdp: signal.sdp });
-            for (const ice of entry.pendingIce.splice(0)) {
-              await entry.pc.addIceCandidate(ice).catch(() => {});
-            }
-          }
+          node.disconnect();
         } catch {
           // ignore
         }
-      } else if (signal.kind === 'ice') {
-        const entry = peersRef.current.get(fromPeerId);
-        if (!entry) return;
-        const cand: RTCIceCandidateInit = {
-          candidate: signal.candidate,
-          sdpMid: signal.sdpMid ?? undefined,
-          sdpMLineIndex: signal.sdpMLineIndex ?? undefined,
-        };
-        if (entry.pc.remoteDescription) {
-          await entry.pc.addIceCandidate(cand).catch(() => {});
-        } else {
-          entry.pendingIce.push(cand);
-        }
       }
-    },
-    [clientId, createPeerConnection, sendMessage]
-  );
+    } catch {
+      // ignore
+    }
+    captureNodesRef.current = [];
+    captureProcessorRef.current = null;
+    prevGateOpenRef.current = false;
+    howlingStreakRef.current = 0;
+    howlingSuppressedUntilRef.current = 0;
+    noiseFloorRef.current = 0.005;
 
-  // 根据房间内的 voicePeers 列表自动维护 WebRTC 连接
+    if (captureCtxRef.current) {
+      captureCtxRef.current.close().catch(() => {});
+      captureCtxRef.current = null;
+    }
+    if (captureStreamRef.current) {
+      for (const track of captureStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      captureStreamRef.current = null;
+    }
+    setMicLevel(0);
+  }, []);
+
+  // WebSocket 重连后自动向服务端重同步麦/听筒状态
   useEffect(() => {
-    if (!selfPeerId) return;
-
-    const activeSelf = micOn || speakerOn;
-    if (!activeSelf) {
-      closeAllPeers();
-      return;
+    if (connectionStatus === 'connected' && (micOnRef.current || speakerOnRef.current)) {
+      sendMessage({
+        type: 'VOICE_STATE',
+        clientId,
+        micOn: micOnRef.current,
+        speakerOn: speakerOnRef.current,
+      });
     }
+  }, [connectionStatus, clientId, sendMessage]);
 
-    // 只和需要互通语音的远端建立连接（至少有一端开麦且另一端开听筒）
-    const desiredPeerIds = new Set<string>();
-    for (const peer of voicePeers) {
-      if (peer.peerId === selfPeerId) continue;
-      const shouldConnect = (micOn && peer.speakerOn) || (speakerOn && peer.micOn);
-      if (shouldConnect) {
-        desiredPeerIds.add(peer.peerId);
-      }
-    }
-
-    // 清理不再需要连接的远端
-    for (const existingId of [...peersRef.current.keys()]) {
-      if (!desiredPeerIds.has(existingId)) {
-        closePeer(existingId);
-      }
-    }
-
-    // 对尚未连接的远端，按字典序决定由哪一端主动发 Offer（彻底避免双端同时建连碰撞）
-    for (const remoteId of desiredPeerIds) {
-      if (!peersRef.current.has(remoteId)) {
-        if (selfPeerId < remoteId) {
-          void sendOfferTo(remoteId);
-        } else {
-          createPeerConnection(remoteId);
-        }
-      }
-    }
-  }, [voicePeers, selfPeerId, micOn, speakerOn, closeAllPeers, closePeer, sendOfferTo, createPeerConnection]);
-
-  // 同步所有远端 <audio> 的听筒静音状态
-  useEffect(() => {
-    for (const entry of peersRef.current.values()) {
-      if (entry.audioEl) {
-        entry.audioEl.muted = !speakerOn;
-        if (speakerOn) {
-          entry.audioEl.play().catch(() => {});
-        }
-      }
-    }
-  }, [speakerOn]);
-
-  // 实时说话音量检测（每 180ms 采样一次，显示声波动画）
+  // 定时刷新当前正在说话成员列表
   useEffect(() => {
     if (!micOn && !speakerOn) {
+      speakingUntilRef.current.clear();
       setSpeakingPeerIds([]);
       return;
     }
 
-    const buf = new Uint8Array(128);
-    const computeLevel = (analyser: AnalyserNode | null): number => {
-      if (!analyser) return 0;
-      analyser.getByteTimeDomainData(buf);
-      let sum = 0;
-      for (let i = 0; i < buf.length; i++) {
-        const delta = Math.abs(buf[i] - 128);
-        sum += delta;
-      }
-      return sum / buf.length;
-    };
-
     const timer = window.setInterval(() => {
-      const speaking: string[] = [];
-      if (micOnRef.current && selfPeerIdRef.current && computeLevel(localAnalyserRef.current) > 4.2) {
-        speaking.push(selfPeerIdRef.current);
-      }
-      if (speakerOnRef.current) {
-        for (const [pid, entry] of peersRef.current.entries()) {
-          if (computeLevel(entry.remoteAnalyser) > 4.2) {
-            speaking.push(pid);
-          }
+      const now = Date.now();
+      const active: string[] = [];
+      for (const [pid, until] of speakingUntilRef.current.entries()) {
+        if (until > now) {
+          active.push(pid);
+        } else {
+          speakingUntilRef.current.delete(pid);
         }
       }
+      active.sort();
       setSpeakingPeerIds((prev) => {
-        if (prev.length === speaking.length && prev.every((id, i) => id === speaking[i])) {
+        if (prev.length === active.length && prev.every((v, i) => v === active[i])) {
           return prev;
         }
-        return speaking;
+        return active;
       });
-    }, 180);
+    }, 150);
 
     return () => window.clearInterval(timer);
   }, [micOn, speakerOn]);
 
-  // 组件卸载时彻底释放麦克风与 WebRTC 连接
   useEffect(() => {
     return () => {
-      stopLocalMic();
-      closeAllPeers();
-      meterCtxRef.current?.close().catch(() => {});
-      meterCtxRef.current = null;
+      stopCapture();
+      peerScheduleRef.current.clear();
+      if (playCtxRef.current) {
+        playCtxRef.current.close().catch(() => {});
+        playCtxRef.current = null;
+      }
+      playInputNodeRef.current = null;
     };
-  }, [stopLocalMic, closeAllPeers]);
+  }, [stopCapture]);
 
-  // 切换麦克风开关
+  // 接收并混音播放远端 "V2" 二进制语音帧
+  const handleBinaryVoiceFrame = useCallback(
+    (buffer: ArrayBuffer) => {
+      if (!speakerOnRef.current) return;
+      const bytes = new Uint8Array(buffer);
+      if (bytes.length < 14 || bytes[0] !== 0x56 || bytes[1] !== 0x32) return;
+
+      const idLen = bytes[2];
+      const headerEnd = 3 + idLen + 2;
+      if (idLen === 0 || bytes.length <= headerEnd) return;
+
+      const idBytes = bytes.subarray(3, 3 + idLen);
+      const fromPeerId = textDecoder
+        ? textDecoder.decode(idBytes)
+        : String.fromCharCode(...idBytes);
+
+      if (!fromPeerId || fromPeerId === selfPeerIdRef.current) return;
+
+      const sampleRate = bytes[3 + idLen] | (bytes[3 + idLen + 1] << 8);
+      if (sampleRate < 8000 || sampleRate > 48000) return;
+
+      const payloadLen = bytes.length - headerEnd;
+      if (payloadLen <= 0) return;
+
+      const engine = ensurePlaybackEngine();
+      if (!engine) return;
+      const { ctx, input } = engine;
+      if (ctx.state !== 'running') return;
+
+      const nowMs = Date.now();
+      speakingUntilRef.current.set(fromPeerId, nowMs + SPEAKING_HOLD_MS);
+      // 告知本地采集链路：当前扬声器正在播放队友声音，启动近距离反回声压制
+      lastRemotePlaybackMsRef.current = nowMs;
+
+      try {
+        const audioBuf = ctx.createBuffer(1, payloadLen, sampleRate);
+        const channel = audioBuf.getChannelData(0);
+        // 接收端再做一次极轻的柔和软限幅，彻底杜绝异常数据包刺耳爆音
+        for (let i = 0; i < payloadLen; i++) {
+          const s = MULAW_DECODE_TABLE[bytes[headerEnd + i]];
+          channel[i] = Math.tanh(s * 1.05) * 0.9;
+        }
+
+        const now = ctx.currentTime;
+        let startAt = peerScheduleRef.current.get(fromPeerId) ?? 0;
+        if (startAt < now + 0.005 || startAt > now + 0.35) {
+          startAt = now + JITTER_BUFFER_SEC;
+        }
+
+        const src = ctx.createBufferSource();
+        src.buffer = audioBuf;
+        src.connect(input);
+        src.start(startAt);
+
+        peerScheduleRef.current.set(fromPeerId, startAt + audioBuf.duration);
+      } catch {
+        // ignore decode glitch
+      }
+    },
+    [ensurePlaybackEngine]
+  );
+
+  // 开启 / 关闭麦克风
   const toggleMic = useCallback(async () => {
     if (micBusy) return;
 
     if (micOnRef.current) {
-      stopLocalMic();
-      // 重置现有连接让对端立即感知收音停止
-      closeAllPeers();
+      stopCapture();
       setMicOn(false);
       sendMessage({
         type: 'VOICE_STATE',
@@ -413,9 +394,11 @@ export function useVoiceChat({
     }
 
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      onToast('error', '当前浏览器不支持语音采集（需使用 HTTPS 打开页面）');
+      onToast('error', '当前环境不支持麦克风采集（请通过 HTTPS 链接打开）');
       return;
     }
+
+    ensurePlaybackEngine();
 
     setMicBusy(true);
     try {
@@ -424,86 +407,203 @@ export function useVoiceChat({
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
+          channelCount: 1,
         },
         video: false,
       });
 
-      localStreamRef.current = stream;
-
-      const ctx = ensureMeterContext();
-      if (ctx) {
-        try {
-          const src = ctx.createMediaStreamSource(stream);
-          const analyser = ctx.createAnalyser();
-          analyser.fftSize = 256;
-          src.connect(analyser);
-          localSourceRef.current = src;
-          localAnalyserRef.current = analyser;
-        } catch {
-          // ignore
-        }
+      const captureCtx = createAudioCtx();
+      if (!captureCtx) {
+        for (const t of stream.getTracks()) t.stop();
+        onToast('error', '当前浏览器音频引擎初始化失败');
+        return;
+      }
+      if (captureCtx.state !== 'running') {
+        await captureCtx.resume().catch(() => {});
       }
 
-      // 开麦时默认同步打开听筒，方便正常对话
-      const nextSpeaker = true;
-      closeAllPeers();
+      // 构建采集侧硬件级人声降噪 + 防炸麦滤波链：
+      // Source -> Highpass(125Hz) -> Lowpass(3600Hz) -> Limiter(-18dB, 12:1) -> ScriptProcessor -> ZeroGain -> Destination
+      const source = captureCtx.createMediaStreamSource(stream);
+
+      const highpass = captureCtx.createBiquadFilter();
+      highpass.type = 'highpass';
+      highpass.frequency.setValueAtTime(125, captureCtx.currentTime);
+      highpass.Q.setValueAtTime(0.707, captureCtx.currentTime);
+
+      const lowpass = captureCtx.createBiquadFilter();
+      lowpass.type = 'lowpass';
+      lowpass.frequency.setValueAtTime(3600, captureCtx.currentTime);
+      lowpass.Q.setValueAtTime(0.707, captureCtx.currentTime);
+
+      const preLimiter = captureCtx.createDynamicsCompressor();
+      preLimiter.threshold.setValueAtTime(-18, captureCtx.currentTime);
+      preLimiter.knee.setValueAtTime(10, captureCtx.currentTime);
+      preLimiter.ratio.setValueAtTime(12, captureCtx.currentTime);
+      preLimiter.attack.setValueAtTime(0.002, captureCtx.currentTime);
+      preLimiter.release.setValueAtTime(0.14, captureCtx.currentTime);
+
+      const processor = captureCtx.createScriptProcessor(2048, 1, 1);
+      const zeroGain = captureCtx.createGain();
+      zeroGain.gain.setValueAtTime(0, captureCtx.currentTime);
+
+      const inputRate = captureCtx.sampleRate || 48000;
+      let uiThrottleCounter = 0;
+
+      processor.onaudioprocess = (ev) => {
+        if (!micOnRef.current) return;
+        const rawInput = ev.inputBuffer.getChannelData(0);
+
+        let sumSq = 0;
+        let peak = 0;
+        for (let i = 0; i < rawInput.length; i++) {
+          const v = rawInput[i];
+          const av = Math.abs(v);
+          if (av > peak) peak = av;
+          sumSq += v * v;
+        }
+        const rms = Math.sqrt(sumSq / rawInput.length);
+        const now = Date.now();
+
+        // 1. 检测是否正在播放队友声音（双机靠太近时的反回声门控 Ducking）
+        const remoteSpeakingNow =
+          speakerOnRef.current && now - lastRemotePlaybackMsRef.current < REMOTE_DUCKING_WINDOW_MS;
+
+        // 2. 自适应背景底噪跟踪（仅在安静/未说话时段平滑更新，过滤空调风扇/饭桌杂音）
+        const baseFloor = noiseFloorRef.current;
+        const currentThreshold = Math.max(
+          BASE_VAD_THRESHOLD,
+          baseFloor * (remoteSpeakingNow ? 3.8 : 2.3)
+        );
+        if (rms < currentThreshold * 1.15) {
+          noiseFloorRef.current = Math.min(0.055, baseFloor * 0.94 + rms * 0.06);
+        }
+
+        // 3. 近距离尖锐纯音啸叫侦测与自动掐断
+        const howlingNow = detectHowlingRisk(rawInput, inputRate, rms, peak);
+        if (howlingNow) {
+          howlingStreakRef.current += 1;
+          if (howlingStreakRef.current >= 2) {
+            howlingSuppressedUntilRef.current = now + HOWLING_COOLDOWN_MS;
+          }
+        } else {
+          howlingStreakRef.current = Math.max(0, howlingStreakRef.current - 1);
+        }
+        const inHowlingSuppress = now < howlingSuppressedUntilRef.current;
+
+        uiThrottleCounter += 1;
+        if (uiThrottleCounter % 2 === 0) {
+          const displayLevel = inHowlingSuppress
+            ? 8
+            : rms < currentThreshold * 0.7
+              ? 0
+              : Math.min(100, Math.round(rms * 380));
+          setMicLevel(displayLevel);
+        }
+
+        // 如果检测到声学正反馈啸叫，立即掐断该帧上行，彻底防止全场炸麦！
+        if (inHowlingSuppress) {
+          prevGateOpenRef.current = false;
+          return;
+        }
+
+        const voiceDetected = rms >= currentThreshold;
+        if (voiceDetected) {
+          lastVoiceActiveMsRef.current = now;
+          if (selfPeerIdRef.current) {
+            speakingUntilRef.current.set(selfPeerIdRef.current, now + SPEAKING_HOLD_MS);
+          }
+        }
+
+        const gateOpen = now - lastVoiceActiveMsRef.current <= VAD_HANGOVER_MS;
+        if (!gateOpen) {
+          prevGateOpenRef.current = false;
+          return;
+        }
+
+        const downsampled = downsampleLinear(rawInput, inputRate, TARGET_SAMPLE_RATE);
+        const len = downsampled.length;
+
+        // 双机近距离时自动柔化上行增益，配合软限幅 Math.tanh 杜绝削波炸麦
+        const txGain = remoteSpeakingNow ? 0.58 : 0.92;
+        const fadeLen = Math.min(80, Math.floor(len / 4)); // ~5ms 柔和包络防开关爆破音
+        const justOpened = !prevGateOpenRef.current;
+        const closingTail = !voiceDetected && now - lastVoiceActiveMsRef.current > VAD_HANGOVER_MS - 70;
+        prevGateOpenRef.current = true;
+
+        const frame = new Uint8Array(4 + len);
+        frame[0] = 0x56; // 'V'
+        frame[1] = 0x31; // '1'
+        frame[2] = TARGET_SAMPLE_RATE & 0xff;
+        frame[3] = (TARGET_SAMPLE_RATE >> 8) & 0xff;
+
+        for (let i = 0; i < len; i++) {
+          let s = downsampled[i] * txGain;
+          // 轻度软噪声抑制（对接近底噪的极微弱电平做平滑衰减）
+          if (Math.abs(s) < baseFloor * 0.9) {
+            s *= 0.25;
+          }
+          // 温暖软限幅，最大输出幅度物理封顶，绝不炸麦
+          s = Math.tanh(s * 1.1) * 0.84;
+
+          if (justOpened && i < fadeLen) {
+            s *= i / fadeLen;
+          } else if (closingTail && i >= len - fadeLen) {
+            s *= (len - 1 - i) / fadeLen;
+          }
+
+          frame[4 + i] = encodeMuLawSample(s);
+        }
+        sendBinary(frame);
+      };
+
+      source.connect(highpass);
+      highpass.connect(lowpass);
+      lowpass.connect(preLimiter);
+      preLimiter.connect(processor);
+      processor.connect(zeroGain);
+      zeroGain.connect(captureCtx.destination);
+
+      captureStreamRef.current = stream;
+      captureCtxRef.current = captureCtx;
+      captureProcessorRef.current = processor;
+      captureNodesRef.current = [source, highpass, lowpass, preLimiter, processor, zeroGain];
+
+      micOnRef.current = true;
+      speakerOnRef.current = true;
       setMicOn(true);
-      setSpeakerOn(nextSpeaker);
+      setSpeakerOn(true);
       sendMessage({
         type: 'VOICE_STATE',
         clientId,
         micOn: true,
-        speakerOn: nextSpeaker,
+        speakerOn: true,
       });
-      // 对房间内已开启听筒的成员主动发起一次重协商 Offer，避免对端保留旧 recvonly 连接
-      for (const peer of voicePeers) {
-        if (peer.peerId !== selfPeerIdRef.current && peer.speakerOn) {
-          void sendOfferTo(peer.peerId);
-        }
-      }
-      onToast('success', '全员麦克风与听筒已开启');
+      onToast('success', '麦克风已开启（已启用降噪与防啸叫保护）');
     } catch (err) {
+      stopCapture();
       const name = err instanceof Error ? err.name : '';
       if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-        onToast('error', '未授予麦克风权限，请在浏览器设置中允许麦克风');
+        onToast('error', '未授予麦克风权限，请在浏览器或微信设置中允许');
       } else if (name === 'NotFoundError') {
         onToast('error', '未检测到可用麦克风设备');
       } else {
-        onToast('error', '开启麦克风失败，请确认使用 HTTPS 且设备有麦克风');
+        onToast('error', '开启麦克风失败，请确认在 HTTPS 页面下重试');
       }
     } finally {
       setMicBusy(false);
     }
-  }, [
-    micBusy,
-    stopLocalMic,
-    closeAllPeers,
-    sendMessage,
-    clientId,
-    onToast,
-    ensureMeterContext,
-    voicePeers,
-    sendOfferTo,
-  ]);
+  }, [micBusy, stopCapture, ensurePlaybackEngine, sendMessage, sendBinary, clientId, onToast]);
 
-  // 切换听筒开关
+  // 开启 / 关闭听筒
   const toggleSpeaker = useCallback(() => {
     const nextSpeaker = !speakerOnRef.current;
-    ensureMeterContext();
-
-    if (!nextSpeaker && micOnRef.current) {
-      // 关闭听筒时保留单独可关或同时关闭，这里仅关闭听筒，不强行关麦（或提示）
-      setSpeakerOn(false);
-      sendMessage({
-        type: 'VOICE_STATE',
-        clientId,
-        micOn: micOnRef.current,
-        speakerOn: false,
-      });
-      onToast('success', '已关闭听筒（不再收听他人语音）');
-      return;
+    if (nextSpeaker) {
+      ensurePlaybackEngine();
+    } else {
+      peerScheduleRef.current.clear();
     }
-
+    speakerOnRef.current = nextSpeaker;
     setSpeakerOn(nextSpeaker);
     sendMessage({
       type: 'VOICE_STATE',
@@ -512,15 +612,16 @@ export function useVoiceChat({
       speakerOn: nextSpeaker,
     });
     onToast('success', nextSpeaker ? '听筒已开启，可收听全员公共语音' : '已关闭听筒');
-  }, [ensureMeterContext, sendMessage, clientId, onToast]);
+  }, [ensurePlaybackEngine, sendMessage, clientId, onToast]);
 
   return {
     micOn,
     speakerOn,
     micBusy,
+    micLevel,
     speakingPeerIds,
     toggleMic,
     toggleSpeaker,
-    handleVoiceSignal,
+    handleBinaryVoiceFrame,
   };
 }

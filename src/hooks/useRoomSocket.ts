@@ -62,6 +62,7 @@ interface UseRoomSocketOptions {
   onPairingControlSaved?: (message: string) => void;
   onHeroControlSaved?: (message: string) => void;
   onVoiceSignal?: (fromPeerId: string, signal: VoiceSignalPayload) => void;
+  onBinaryMessage?: (data: ArrayBuffer) => void;
 }
 
 export function useRoomSocket({
@@ -70,6 +71,7 @@ export function useRoomSocket({
   onPairingControlSaved,
   onHeroControlSaved,
   onVoiceSignal,
+  onBinaryMessage,
 }: UseRoomSocketOptions) {
   const [clientId] = useState<string>(() => getOrCreateClientId());
   const [selfPlayerId, setSelfPlayerId] = useState<string>('');
@@ -89,6 +91,7 @@ export function useRoomSocket({
   const onPairingControlSavedRef = useRef(onPairingControlSaved);
   const onHeroControlSavedRef = useRef(onHeroControlSaved);
   const onVoiceSignalRef = useRef(onVoiceSignal);
+  const onBinaryMessageRef = useRef(onBinaryMessage);
   const reconnectAttemptRef = useRef<number>(0);
   const reconnectTimerRef = useRef<number | null>(null);
   const pingTimerRef = useRef<number | null>(null);
@@ -99,6 +102,7 @@ export function useRoomSocket({
   onPairingControlSavedRef.current = onPairingControlSaved;
   onHeroControlSavedRef.current = onHeroControlSaved;
   onVoiceSignalRef.current = onVoiceSignal;
+  onBinaryMessageRef.current = onBinaryMessage;
 
   const sendMessage = useCallback((msg: ClientMessage) => {
     const ws = wsRef.current;
@@ -108,6 +112,13 @@ export function useRoomSocket({
     }
     if (msg.type !== 'PING') {
       pendingMessagesRef.current.push(msg);
+    }
+  }, []);
+
+  const sendBinary = useCallback((data: ArrayBuffer | Uint8Array) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 65536) {
+      ws.send(data);
     }
   }, []);
 
@@ -124,6 +135,7 @@ export function useRoomSocket({
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}/ws`;
     const ws = new WebSocket(wsUrl);
+    ws.binaryType = 'arraybuffer';
     wsRef.current = ws;
 
     ws.onopen = () => {
@@ -156,9 +168,16 @@ export function useRoomSocket({
     };
 
     ws.onmessage = (event) => {
+      if (event.data instanceof ArrayBuffer) {
+        onBinaryMessageRef.current?.(event.data);
+        return;
+      }
+      if (typeof event.data !== 'string') {
+        return;
+      }
       let data: ServerMessage;
       try {
-        data = JSON.parse(event.data as string) as ServerMessage;
+        data = JSON.parse(event.data) as ServerMessage;
       } catch {
         return;
       }
@@ -264,5 +283,6 @@ export function useRoomSocket({
     connectionStatus,
     serverTimeOffset,
     sendMessage,
+    sendBinary,
   };
 }
