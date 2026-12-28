@@ -1,9 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ClientMessage, PairingControlConfig, RoomState, ServerMessage } from '../types';
+import type {
+  ClientMessage,
+  HeroControlConfig,
+  PairingControlConfig,
+  RoomState,
+  ServerMessage,
+  VoiceSignalPayload,
+} from '../types';
 
 const CLIENT_ID_KEY = 'hok_5v5_client_id';
 const NICKNAME_KEY = 'hok_5v5_nickname';
 const DEFAULT_PAIRING_CONTROL: PairingControlConfig = {
+  enabled: false,
+  rules: [],
+};
+const DEFAULT_HERO_CONTROL: HeroControlConfig = {
   enabled: false,
   rules: [],
 };
@@ -49,12 +60,16 @@ interface UseRoomSocketOptions {
   onError: (message: string, code?: string) => void;
   onAuthResult?: (role: 'host' | 'super_host' | 'none', message: string) => void;
   onPairingControlSaved?: (message: string) => void;
+  onHeroControlSaved?: (message: string) => void;
+  onVoiceSignal?: (fromPeerId: string, signal: VoiceSignalPayload) => void;
 }
 
 export function useRoomSocket({
   onError,
   onAuthResult,
   onPairingControlSaved,
+  onHeroControlSaved,
+  onVoiceSignal,
 }: UseRoomSocketOptions) {
   const [clientId] = useState<string>(() => getOrCreateClientId());
   const [selfPlayerId, setSelfPlayerId] = useState<string>('');
@@ -63,6 +78,7 @@ export function useRoomSocket({
   const [pairingControl, setPairingControl] = useState<PairingControlConfig>(
     DEFAULT_PAIRING_CONTROL
   );
+  const [heroControl, setHeroControl] = useState<HeroControlConfig>(DEFAULT_HERO_CONTROL);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('connecting');
   const [serverTimeOffset, setServerTimeOffset] = useState<number>(0);
 
@@ -71,6 +87,8 @@ export function useRoomSocket({
   const onErrorRef = useRef(onError);
   const onAuthResultRef = useRef(onAuthResult);
   const onPairingControlSavedRef = useRef(onPairingControlSaved);
+  const onHeroControlSavedRef = useRef(onHeroControlSaved);
+  const onVoiceSignalRef = useRef(onVoiceSignal);
   const reconnectAttemptRef = useRef<number>(0);
   const reconnectTimerRef = useRef<number | null>(null);
   const pingTimerRef = useRef<number | null>(null);
@@ -79,6 +97,8 @@ export function useRoomSocket({
   onErrorRef.current = onError;
   onAuthResultRef.current = onAuthResult;
   onPairingControlSavedRef.current = onPairingControlSaved;
+  onHeroControlSavedRef.current = onHeroControlSaved;
+  onVoiceSignalRef.current = onVoiceSignal;
 
   const sendMessage = useCallback((msg: ClientMessage) => {
     const ws = wsRef.current;
@@ -156,11 +176,21 @@ export function useRoomSocket({
         } else if (!superFlag) {
           setPairingControl(DEFAULT_PAIRING_CONTROL);
         }
+        if (superFlag && data.heroControl) {
+          setHeroControl(data.heroControl);
+        } else if (!superFlag) {
+          setHeroControl(DEFAULT_HERO_CONTROL);
+        }
       } else if (data.type === 'AUTH_RESULT') {
         onAuthResultRef.current?.(data.role, data.message);
       } else if (data.type === 'PAIRING_CONTROL_SAVED') {
         setPairingControl(data.pairingControl);
         onPairingControlSavedRef.current?.(data.message);
+      } else if (data.type === 'HERO_CONTROL_SAVED') {
+        setHeroControl(data.heroControl);
+        onHeroControlSavedRef.current?.(data.message);
+      } else if (data.type === 'VOICE_SIGNAL') {
+        onVoiceSignalRef.current?.(data.fromPeerId, data.signal);
       } else if (data.type === 'PONG') {
         setServerTimeOffset(data.serverTime - Date.now());
       } else if (data.type === 'ERROR') {
@@ -230,6 +260,7 @@ export function useRoomSocket({
     room,
     isSuperHost,
     pairingControl,
+    heroControl,
     connectionStatus,
     serverTimeOffset,
     sendMessage,
