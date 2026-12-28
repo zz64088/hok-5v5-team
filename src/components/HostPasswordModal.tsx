@@ -15,11 +15,20 @@ import {
   Sparkles,
   Swords,
   Trash2,
+  UserMinus,
   Users,
   X,
 } from 'lucide-react';
-import type { PairingControlConfig, PairingRule, PairingRuleMode, Player } from '../types';
+import type {
+  HeroControlConfig,
+  HeroRigRule,
+  PairingControlConfig,
+  PairingRule,
+  PairingRuleMode,
+  Player,
+} from '../types';
 import { evaluateRulesPreview, type TermMatchInfo } from '../utils/pairingPreview';
+import { HeroRigPanel } from './HeroRigPanel';
 
 const MAX_RULES = 10;
 const MAX_GROUP_SIZE = 5;
@@ -27,12 +36,27 @@ const MAX_GROUP_SIZE = 5;
 interface HostPasswordModalProps {
   open: boolean;
   isSuperHost: boolean;
+  hostClientId: string;
+  isAnimating: boolean;
   pairingControl: PairingControlConfig;
+  heroControl: HeroControlConfig;
   players: Player[];
   onClose: () => void;
   onSubmitPassword: (password: string) => void;
   onClearSuperHost: () => void;
+  onRevokeHost: () => void;
   onUpdatePairingControl: (config: PairingControlConfig) => void;
+  onUpdateHeroControl: (config: HeroControlConfig) => void;
+}
+
+function cloneHeroRules(rules: HeroRigRule[]): HeroRigRule[] {
+  return rules.map((r) => ({
+    id: r.id,
+    enabled: r.enabled,
+    playerTerm: r.playerTerm,
+    heroIds: [...r.heroIds],
+    probability: r.probability,
+  }));
 }
 
 function cloneRules(rules: PairingRule[]): PairingRule[] {
@@ -57,19 +81,29 @@ function serializeConfig(enabled: boolean, rules: PairingRule[]): string {
 export function HostPasswordModal({
   open,
   isSuperHost,
+  hostClientId,
+  isAnimating,
   pairingControl,
+  heroControl,
   players,
   onClose,
   onSubmitPassword,
   onClearSuperHost,
+  onRevokeHost,
   onUpdatePairingControl,
+  onUpdateHeroControl,
 }: HostPasswordModalProps) {
   const [password, setPassword] = useState('');
   const [showPasswordBox, setShowPasswordBox] = useState(false);
+  const [activeTab, setActiveTab] = useState<'pairing' | 'hero'>('pairing');
 
   // 草稿状态（仅在弹窗打开或刚激活超级房主时同步服务端，避免 ROOM_STATE 冲掉草稿）
   const [enabled, setEnabled] = useState<boolean>(pairingControl.enabled);
   const [rules, setRules] = useState<PairingRule[]>(() => cloneRules(pairingControl.rules));
+  const [heroEnabled, setHeroEnabled] = useState<boolean>(heroControl.enabled);
+  const [heroRules, setHeroRules] = useState<HeroRigRule[]>(() =>
+    cloneHeroRules(heroControl.rules)
+  );
 
   // 二级视图：null 表示列表页，非 null 表示新增/编辑规则页
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
@@ -93,6 +127,8 @@ export function HostPasswordModal({
     if (justOpened || justBecameSuper) {
       setEnabled(pairingControl.enabled);
       setRules(cloneRules(pairingControl.rules));
+      setHeroEnabled(heroControl.enabled);
+      setHeroRules(cloneHeroRules(heroControl.rules));
       setEditingRuleId(null);
       setIsCreatingRule(false);
       setEditorError('');
@@ -101,7 +137,7 @@ export function HostPasswordModal({
 
     wasOpenRef.current = open;
     wasSuperHostRef.current = isSuperHost;
-  }, [open, isSuperHost, pairingControl]);
+  }, [open, isSuperHost, pairingControl, heroControl]);
 
   const previewMap = useMemo(() => evaluateRulesPreview(rules, players), [rules, players]);
 
@@ -140,6 +176,22 @@ export function HostPasswordModal({
     setEditingRuleId(null);
     setIsCreatingRule(false);
     onUpdatePairingControl({
+      enabled: false,
+      rules: [],
+    });
+  };
+
+  const handleSaveHeroControl = () => {
+    onUpdateHeroControl({
+      enabled: heroEnabled,
+      rules: cloneHeroRules(heroRules),
+    });
+  };
+
+  const handleClearHeroControl = () => {
+    setHeroEnabled(false);
+    setHeroRules([]);
+    onUpdateHeroControl({
       enabled: false,
       rules: [],
     });
@@ -471,8 +523,78 @@ export function HostPasswordModal({
           </div>
         </div>
 
+        {/* 顶部双标签页 + 移入面板内的页面房主管理条（主界面零痕迹，防肩窥） */}
+        {!inEditor && (
+          <div className="shrink-0 space-y-2 border-b border-slate-800/80 bg-[#0D152A] px-4 py-2">
+            {hostClientId && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#080F1E] px-2.5 py-1.5">
+                <span className="truncate text-[10px] font-semibold text-slate-300">
+                  当前页面房主：
+                  <strong className="text-amber-200">
+                    {players.find((p) => p.id === hostClientId)?.name || '观战席持有'}
+                  </strong>
+                </span>
+                {!isAnimating && (
+                  <button
+                    type="button"
+                    onClick={onRevokeHost}
+                    className="inline-flex shrink-0 items-center gap-1 rounded border border-rose-400/50 bg-rose-500/15 px-2 py-0.5 text-[10px] font-bold text-rose-200 hover:bg-rose-500/25"
+                  >
+                    <UserMinus className="h-3 w-3" />
+                    撤掉房主
+                  </button>
+                )}
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setActiveTab('pairing')}
+                className={`flex items-center justify-center gap-1.5 rounded-lg border py-2 text-xs font-extrabold transition ${
+                  activeTab === 'pairing'
+                    ? 'border-amber-400/75 bg-amber-400/20 text-amber-100'
+                    : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Users className="h-3.5 w-3.5" />
+                <span>分队内幕</span>
+                {enabled && rules.length > 0 && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('hero')}
+                className={`flex items-center justify-center gap-1.5 rounded-lg border py-2 text-xs font-extrabold transition ${
+                  activeTab === 'hero'
+                    ? 'border-amber-400/75 bg-amber-400/20 text-amber-100'
+                    : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>英雄内幕</span>
+                {heroEnabled && heroRules.length > 0 && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                )}
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* 主内容滚动区 */}
-        {!inEditor ? (
+        {!inEditor && activeTab === 'hero' ? (
+          <HeroRigPanel
+            enabled={heroEnabled}
+            rules={heroRules}
+            serverConfig={heroControl}
+            players={players}
+            onChangeEnabled={setHeroEnabled}
+            onChangeRules={setHeroRules}
+            onSave={handleSaveHeroControl}
+            onClear={handleClearHeroControl}
+          />
+        ) : !inEditor ? (
           <>
             <div className="flex-1 space-y-3 overflow-y-auto px-4 py-3.5">
               {/* 全局总开关卡片 */}

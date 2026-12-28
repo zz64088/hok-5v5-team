@@ -4,16 +4,17 @@ import {
   Crown,
   Eye,
   LogOut,
+  Mic,
   Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
-  ShieldAlert,
   Sparkles,
   Swords,
   UserMinus,
   UserPlus,
   Users,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { getSavedNickname } from '../hooks/useRoomSocket';
@@ -25,6 +26,7 @@ interface WaitingAreaProps {
   room: RoomState;
   clientId: string;
   isSuperHost: boolean;
+  speakingPeerIds: string[];
   wxUser: WechatUser | null;
   wechatEnabled: boolean;
   onStartWechatAuth: () => void;
@@ -36,6 +38,9 @@ interface WaitingAreaProps {
   onTransferHost: (targetClientId: string) => void;
   onRevokeHost: () => void;
   onStartDraw: () => void;
+  onStartHeroDraw: () => void;
+  onRerollHeroDraw: () => void;
+  onFinishLanePick: () => void;
   onRerollDraw: () => void;
   onBackToLobby: () => void;
 }
@@ -44,6 +49,7 @@ export function WaitingArea({
   room,
   clientId,
   isSuperHost,
+  speakingPeerIds,
   wxUser,
   wechatEnabled,
   onStartWechatAuth,
@@ -55,6 +61,9 @@ export function WaitingArea({
   onTransferHost,
   onRevokeHost,
   onStartDraw,
+  onStartHeroDraw,
+  onRerollHeroDraw,
+  onFinishLanePick,
   onRerollDraw,
   onBackToLobby,
 }: WaitingAreaProps) {
@@ -73,14 +82,14 @@ export function WaitingArea({
 
   const isHost = room.hostClientId === clientId;
   const canControl = isHost || isSuperHost;
-  const isDrawing = room.status === 'drawing';
+  const isDrawing = room.status === 'drawing' || room.status === 'drawing_heroes';
+  const isTeamReady = room.status === 'team_ready';
 
   useEffect(() => {
     setEditingRename(false);
     setRenameValue('');
   }, [selectedPlayerId]);
 
-  // 若选中成员已离开、进入抽签动画或失去管理权限，自动取消选中
   useEffect(() => {
     if (!canControl || isDrawing) {
       setSelectedPlayerId(null);
@@ -107,6 +116,11 @@ export function WaitingArea({
     ? room.players.find((p) => p.id === selectedPlayerId) ?? null
     : null;
 
+  // 在场状态统计：清晰区分真人在房、真人离线、房主代录
+  const onlineRealCount = room.players.filter((p) => !p.isProxy && p.connected).length;
+  const offlineRealCount = room.players.filter((p) => !p.isProxy && !p.connected).length;
+  const proxyCount = room.players.filter((p) => p.isProxy).length;
+
   const handleJoinSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!joinName.trim()) return;
@@ -121,7 +135,7 @@ export function WaitingArea({
   };
 
   const getPlayerTeam = (playerId: string): 'blue' | 'red' | null => {
-    if (!isResult || !room.drawResult) return null;
+    if ((!isResult && !isTeamReady) || !room.drawResult) return null;
     if (room.drawResult.blueTeam.some((p) => p.id === playerId)) return 'blue';
     if (room.drawResult.redTeam.some((p) => p.id === playerId)) return 'red';
     return null;
@@ -131,46 +145,39 @@ export function WaitingArea({
     return room.players[idx] ?? null;
   });
 
-  const visibleHostPlayer = room.hostClientId
-    ? room.players.find((p) => p.id === room.hostClientId) ?? null
-    : null;
-
   return (
     <section className="mx-auto flex w-full max-w-md flex-col gap-3 px-4 pb-36 pt-3">
-      {/* 仅对隐藏超级房主可见的控制台状态条 */}
-      {isSuperHost && (
-        <div className="kpl-cut-sm flex items-center justify-between gap-2 border border-emerald-400/45 bg-emerald-950/35 px-3 py-2">
-          <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-bold text-emerald-200">
-            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-            <span className="truncate">
-              隐藏最高权限 ·{' '}
-              {room.hostClientId
-                ? `页面房主: ${visibleHostPlayer ? visibleHostPlayer.name : '观战席持有'}`
-                : '当前无页面房主'}
-            </span>
-          </div>
-          {room.hostClientId && !isDrawing && (
-            <button
-              type="button"
-              onClick={onRevokeHost}
-              className="kpl-cut-sm inline-flex shrink-0 items-center gap-1 border border-rose-400/50 bg-rose-500/20 px-2 py-0.5 text-[10px] font-bold text-rose-200 active:scale-95"
-            >
-              <UserMinus className="h-3 w-3" />
-              撤掉房主
-            </button>
-          )}
-        </div>
-      )}
-
-      {/* 等候区 2行 × 5列 紧凑方阵 */}
+      {/* 等候区 2行 × 5列 赛事备战席（主界面零超级房主外露，极致隐蔽） */}
       <div>
-        <div className="mb-1.5 flex items-center justify-between px-0.5">
-          <h3 className="flex items-center gap-1.5 text-xs font-extrabold tracking-wider text-slate-200">
-            <Users className="h-3.5 w-3.5 text-amber-300" />
-            等候区 ({room.players.length}/10)
-          </h3>
+        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1 px-0.5">
+          <div className="flex items-center gap-1.5">
+            <h3 className="flex items-center gap-1.5 text-xs font-extrabold tracking-wider text-slate-100">
+              <Users className="h-3.5 w-3.5 text-amber-300" />
+              备战席 ({room.players.length}/10)
+            </h3>
+            {room.players.length > 0 && (
+              <div className="flex items-center gap-1 text-[9px] font-bold">
+                <span className="inline-flex items-center gap-1 rounded border border-emerald-400/40 bg-emerald-500/15 px-1.5 py-0.5 text-emerald-200">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                  在房 {onlineRealCount}
+                </span>
+                {offlineRealCount > 0 && (
+                  <span className="inline-flex items-center gap-0.5 rounded border border-amber-500/45 bg-amber-950/60 px-1.5 py-0.5 text-amber-300">
+                    <WifiOff className="h-2.5 w-2.5" />
+                    离线 {offlineRealCount}
+                  </span>
+                )}
+                {proxyCount > 0 && (
+                  <span className="rounded border border-indigo-400/40 bg-indigo-500/15 px-1.5 py-0.5 text-indigo-200">
+                    代录 {proxyCount}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
           <span className="text-[10px] text-slate-400">
-            {canControl && !isDrawing ? '点击成员头像可管理房主/移出' : '首位加入默认房主'}
+            {canControl && !isDrawing ? '点成员可改名/管房主' : '首位加入默认房主'}
           </span>
         </div>
 
@@ -181,12 +188,12 @@ export function WaitingArea({
               return (
                 <div
                   key={`empty-${index}`}
-                  className="kpl-cut-sm flex h-[60px] flex-col items-center justify-center gap-0.5 border border-dashed border-slate-700/75 bg-[#0A1120]/60 px-1 text-center"
+                  className="kpl-cut-sm flex h-[74px] flex-col items-center justify-center gap-0.5 border border-dashed border-slate-700/75 bg-[#0A1120]/60 px-1 text-center"
                 >
                   <span className="font-mono text-[9px] font-bold text-slate-600">
                     {floorTag}
                   </span>
-                  <span className="text-[10px] text-slate-500">空位</span>
+                  <span className="text-[10px] text-slate-500">空席</span>
                 </div>
               );
             }
@@ -195,6 +202,10 @@ export function WaitingArea({
             const isSelf = player.id === clientId;
             const team = getPlayerTeam(player.id);
             const isSelected = selectedPlayerId === player.id;
+            const isOffline = !player.isProxy && !player.connected;
+            const voiceState = room.voicePeers?.find((v) => v.peerId === player.id);
+            const isMicOpen = Boolean(voiceState?.micOn);
+            const isSpeaking = speakingPeerIds.includes(player.id);
             const canManage = isSuperHost
               ? !isDrawing && !(isSelf && isHost)
               : isHost && !isSelf && !isDrawing;
@@ -208,23 +219,42 @@ export function WaitingArea({
                   if (!canManage) return;
                   setSelectedPlayerId((prev) => (prev === player.id ? null : player.id));
                 }}
-                className={`kpl-cut-sm relative flex h-[60px] min-w-0 flex-col items-center justify-between overflow-hidden border px-1 py-1.5 text-center transition ${
+                className={`kpl-cut-sm relative flex h-[74px] min-w-0 flex-col items-center justify-between overflow-hidden border px-1 py-1 text-center transition ${
                   isSelected
                     ? 'border-amber-300 bg-amber-500/25 ring-1 ring-amber-300/70'
-                    : isSelf
-                      ? 'border-amber-400/75 bg-gradient-to-b from-amber-500/20 to-[#0E1629] shadow-[0_0_12px_rgba(230,190,83,0.18)]'
-                      : isSeatHost
-                        ? 'border-amber-400/40 bg-[#121D36]'
-                        : 'border-slate-700/80 bg-[#0E1629]'
+                    : isSpeaking
+                      ? 'border-emerald-400 bg-emerald-950/45 ring-1 ring-emerald-400/75 shadow-[0_0_14px_rgba(52,211,153,0.4)]'
+                      : isOffline
+                        ? 'border-dashed border-amber-500/45 bg-[#090D18]/75 opacity-80'
+                        : isSelf
+                          ? 'border-amber-400/80 bg-gradient-to-b from-amber-500/22 to-[#0E1629] shadow-[0_0_12px_rgba(230,190,83,0.2)]'
+                          : isSeatHost
+                            ? 'border-amber-400/45 bg-[#121D36]'
+                            : 'border-slate-700/85 bg-[#0E1629]'
                 } ${canManage ? 'cursor-pointer active:scale-95' : 'cursor-default'}`}
               >
-                {/* 顶部角标：左在线点/阵营点，右房主皇冠/我 */}
-                <div className="flex w-full items-center justify-between px-0.5">
+                {/* 第一行：明确清晰的在房/离线/代录状态标签 + 开麦/皇冠/我 */}
+                <div className="flex w-full items-center justify-between gap-0.5">
+                  {player.isProxy ? (
+                    <span className="rounded bg-indigo-500/25 px-1 py-0.2 text-[8px] font-bold leading-tight text-indigo-200">
+                      代录
+                    </span>
+                  ) : isOffline ? (
+                    <span className="inline-flex items-center gap-0.5 rounded bg-amber-950/90 px-1 py-0.2 text-[8px] font-bold leading-tight text-amber-300">
+                      离线
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/20 px-1 py-0.2 text-[8px] font-bold leading-tight text-emerald-300">
+                      <span className="h-1 w-1 animate-pulse rounded-full bg-emerald-400" />
+                      在线
+                    </span>
+                  )}
+
                   <span className="flex items-center gap-0.5">
-                    {!player.isProxy && (
-                      <span
-                        className={`h-1.5 w-1.5 rounded-full ${
-                          player.connected ? 'bg-emerald-400' : 'bg-slate-500'
+                    {isMicOpen && (
+                      <Mic
+                        className={`h-2.5 w-2.5 ${
+                          isSpeaking ? 'animate-bounce text-emerald-300' : 'text-emerald-400/85'
                         }`}
                       />
                     )}
@@ -235,12 +265,6 @@ export function WaitingArea({
                         }`}
                       />
                     )}
-                    {!team && player.isProxy && (
-                      <span className="text-[8px] leading-none text-slate-400">代</span>
-                    )}
-                  </span>
-
-                  <span className="flex items-center gap-0.5">
                     {isSeatHost && <Crown className="h-2.5 w-2.5 text-amber-400" />}
                     {isSelf && (
                       <span className="rounded bg-amber-400/35 px-0.5 text-[8px] font-black leading-tight text-amber-100">
@@ -250,16 +274,22 @@ export function WaitingArea({
                   </span>
                 </div>
 
-                {/* 中间头像 */}
-                <PlayerAvatar
-                  name={player.name}
-                  avatar={player.avatar}
-                  size="sm"
-                  tone={isSelf ? 'gold' : team ?? 'neutral'}
-                />
+                {/* 中间头像（离线时自动降饱和度视觉区分） */}
+                <div className={isOffline ? 'grayscale opacity-70' : ''}>
+                  <PlayerAvatar
+                    name={player.name}
+                    avatar={player.avatar}
+                    size="sm"
+                    tone={isSelf ? 'gold' : team ?? 'neutral'}
+                  />
+                </div>
 
                 {/* 底部昵称 */}
-                <span className="w-full truncate text-[10px] font-bold leading-tight text-slate-100">
+                <span
+                  className={`w-full truncate text-[10px] font-bold leading-tight ${
+                    isOffline ? 'text-slate-400' : 'text-slate-100'
+                  }`}
+                >
                   {player.name}
                 </span>
               </button>
@@ -267,7 +297,7 @@ export function WaitingArea({
           })}
         </div>
 
-        {/* 房主/超级房主点击成员后弹出的紧凑管理条 */}
+        {/* 房主点击成员后弹出的紧凑管理条 */}
         {canControl && selectedPlayer && !isDrawing && (
           <div className="kpl-cut-sm mt-2 border border-amber-400/45 bg-[#121D35] px-3 py-2">
             {editingRename ? (
@@ -378,7 +408,7 @@ export function WaitingArea({
 
       {/* 个人入座 / 身份条 */}
       {isSeated ? (
-        <div className="kpl-cut-sm flex items-center justify-between border border-emerald-400/30 bg-emerald-950/30 px-3 py-2">
+        <div className="kpl-cut-sm flex items-center justify-between border border-emerald-400/35 bg-emerald-950/30 px-3 py-2">
           <div className="flex min-w-0 items-center gap-2">
             {selfPlayer && (
               <PlayerAvatar
@@ -391,6 +421,10 @@ export function WaitingArea({
             <div className="flex min-w-0 items-center gap-1.5">
               <span className="truncate text-xs font-bold text-emerald-100">
                 {selfPlayer?.name}
+              </span>
+              <span className="inline-flex shrink-0 items-center gap-1 rounded border border-emerald-400/40 bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300">
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+                已在房内
               </span>
               {isHost && (
                 <span className="inline-flex shrink-0 items-center gap-0.5 rounded border border-amber-400/40 bg-amber-400/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
@@ -408,7 +442,7 @@ export function WaitingArea({
               className="kpl-cut-sm flex shrink-0 items-center gap-1 border border-slate-700 bg-slate-900/90 px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:border-rose-400/50 hover:text-rose-200 active:scale-95"
             >
               <LogOut className="h-3 w-3" />
-              退出等候区
+              退出席位
             </button>
           )}
         </div>
@@ -417,8 +451,8 @@ export function WaitingArea({
           <Eye className="h-4 w-4 shrink-0 text-amber-300" />
           <p className="text-[11px] font-medium text-amber-100">
             {isFull
-              ? '10 人已满员 · 当前为观战模式，可实时看上方分队'
-              : '组队进行中或已出结果 · 当前为观战模式'}
+              ? '10 人已满员 · 当前为观战席，可实时观看上方赛场抽签'
+              : '抽签进行中或已出结果 · 当前为观战视角'}
           </p>
         </div>
       ) : (
@@ -430,8 +464,8 @@ export function WaitingArea({
             <span className="flex items-center gap-1 text-[11px] font-bold text-amber-200">
               <UserPlus className="h-3.5 w-3.5 text-amber-400" />
               {room.players.length === 0
-                ? '首位加入自动成为房主 · 填名字进入等候区'
-                : `输入名字加入等候区（还剩 ${remaining} 位）`}
+                ? '首位加入自动成为房主 · 填名字进入备战席'
+                : `输入名字加入备战席（还剩 ${remaining} 位）`}
             </span>
             {wechatEnabled && !wxUser && (
               <button
@@ -471,18 +505,20 @@ export function WaitingArea({
               type="submit"
               className="kpl-cut-sm gold-cta shrink-0 px-3.5 py-2 text-xs font-black transition"
             >
-              加入等候区
+              加入备战席
             </button>
           </div>
         </form>
       )}
 
       {/* 底部固定房主操作栏 */}
-      <div className="safe-bottom fixed inset-x-0 bottom-0 z-30 border-t border-amber-400/25 bg-[#070B16]/95 px-4 pt-2.5 backdrop-blur-md">
+      <div className="safe-bottom fixed inset-x-0 bottom-0 z-30 border-t border-amber-400/30 bg-[#060A15]/95 px-4 pt-2.5 shadow-[0_-8px_28px_rgba(0,0,0,0.65)] backdrop-blur-md">
         <div className="mx-auto max-w-md space-y-2">
           {isDrawing ? (
-            <div className="py-2 text-center text-xs font-bold text-amber-300">
-              正在进行 5V5 随机组队，请看上方对阵台...
+            <div className="py-2 text-center text-xs font-extrabold text-amber-200">
+              {room.status === 'drawing_heroes'
+                ? '⚔️ 第二轮 · 命运英雄抽选中，屏住呼吸看上方舞台...'
+                : '⚡ 第一轮 · 5V5 阵营分配中，请看上方对阵台...'}
             </div>
           ) : canControl && isLobby ? (
             <>
@@ -517,23 +553,75 @@ export function WaitingArea({
                 }`}
               >
                 <Swords className="h-4 w-4" />
-                {isFull ? '开始组队' : `还差 ${remaining} 人满员开抽`}
+                {isFull
+                  ? room.options.randomHeroEnabled
+                    ? '开始组队（第一轮分队）'
+                    : '开始组队'
+                  : `还差 ${remaining} 人满员开抽`}
               </button>
             </>
-          ) : canControl && isResult ? (
-            <div className="flex gap-2.5">
+          ) : canControl && isTeamReady ? (
+            <div className="flex gap-2">
               <button
                 type="button"
                 onClick={onBackToLobby}
-                className="kpl-cut-sm flex items-center justify-center gap-1.5 border border-slate-700 bg-slate-900 px-4 py-3 text-xs font-bold text-slate-200 transition hover:border-slate-500 active:scale-95"
+                className="kpl-cut-sm flex items-center justify-center gap-1 border border-slate-700 bg-slate-900 px-3 py-3 text-xs font-bold text-slate-200 transition hover:border-slate-500 active:scale-95"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                重置准备
+                重置
               </button>
               <button
                 type="button"
                 onClick={onRerollDraw}
-                className="kpl-cut gold-cta kpl-sweep flex flex-1 items-center justify-center gap-2 py-3 text-sm font-black transition"
+                className="kpl-cut-sm flex items-center justify-center gap-1 border border-sky-400/40 bg-sky-500/15 px-3 py-3 text-xs font-bold text-sky-200 transition hover:bg-sky-500/25 active:scale-95"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                重分队
+              </button>
+              {room.options.randomHeroEnabled ? (
+                <button
+                  type="button"
+                  onClick={onStartHeroDraw}
+                  className="kpl-cut gold-cta kpl-sweep flex flex-1 items-center justify-center gap-1.5 py-3 text-xs font-black tracking-wide transition sm:text-sm"
+                >
+                  <Sparkles className="h-4 w-4" />
+                  第二轮 · 开始抽英雄
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onFinishLanePick}
+                  className="kpl-cut gold-cta kpl-sweep flex flex-1 items-center justify-center gap-1.5 py-3 text-xs font-black tracking-wide transition sm:text-sm"
+                >
+                  <CheckCircle2 className="h-4 w-4" />
+                  确认锁定分路
+                </button>
+              )}
+            </div>
+          ) : canControl && isResult ? (
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={onBackToLobby}
+                className="kpl-cut-sm flex items-center justify-center gap-1 border border-slate-700 bg-slate-900 px-3.5 py-3 text-xs font-bold text-slate-200 transition hover:border-slate-500 active:scale-95"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                重置准备
+              </button>
+              {room.options.randomHeroEnabled && (
+                <button
+                  type="button"
+                  onClick={onRerollHeroDraw}
+                  className="kpl-cut-sm flex items-center justify-center gap-1 border border-amber-400/55 bg-amber-400/15 px-3 py-3 text-xs font-extrabold text-amber-200 transition hover:bg-amber-400/25 active:scale-95"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  重抽英雄
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onRerollDraw}
+                className="kpl-cut gold-cta kpl-sweep flex flex-1 items-center justify-center gap-1.5 py-3 text-xs font-black transition sm:text-sm"
               >
                 <RefreshCw className="h-4 w-4" />
                 重新组队
@@ -541,11 +629,17 @@ export function WaitingArea({
             </div>
           ) : (
             <div className="py-1.5 text-center text-xs text-slate-400">
-              {isResult
-                ? '等待房主点击“重新组队”或“重置准备”...'
-                : isFull
-                  ? '10 人已满员，等待房主点击“开始组队”...'
-                  : `等待群友集结满 10 人后由房主点击“开始组队”（当前 ${room.players.length}/10）`}
+              {isTeamReady
+                ? room.options.selfPickLaneEnabled
+                  ? room.options.randomHeroEnabled
+                    ? '请在上方选择本队分路，等待房主开启第二轮抽英雄...'
+                    : '请在上方选择本队分路，等待房主锁定确认...'
+                  : '第一轮分队完成，等待房主点击“第二轮 · 开始抽英雄”...'
+                : isResult
+                  ? '等待房主点击“重抽英雄”、“重新组队”或“重置准备”...'
+                  : isFull
+                    ? '10 人已满员，等待房主点击“开始组队”...'
+                    : `等待群友集结满 10 人后由房主点击“开始组队”（当前 ${room.players.length}/10）`}
             </div>
           )}
         </div>
