@@ -1444,6 +1444,38 @@ export class RoomManager {
     this.broadcastRoom();
   }
 
+  public relayVoiceAudio(ws: WebSocket, raw: Buffer): void {
+    const session = this.room.sockets.get(ws);
+    if (!session || !session.micOn) return;
+
+    // 校验魔数 "V1" (0x56, 0x31) 与长度边界（防止异常大包）
+    if (raw.length < 12 || raw.length > 8192) return;
+    if (raw[0] !== 0x56 || raw[1] !== 0x31) return;
+
+    const idBuf = Buffer.from(session.publicId, 'utf8');
+    if (idBuf.length === 0 || idBuf.length > 64) return;
+
+    // 拼装下行语音帧："V2" + idLen(1B) + fromPeerId + sampleRate(2B) + mulawPayload
+    const payload = raw.subarray(2);
+    const outFrame = Buffer.allocUnsafe(3 + idBuf.length + payload.length);
+    outFrame[0] = 0x56;
+    outFrame[1] = 0x32;
+    outFrame[2] = idBuf.length;
+    idBuf.copy(outFrame, 3);
+    payload.copy(outFrame, 3 + idBuf.length);
+
+    for (const [peerWs, peerSession] of this.room.sockets.entries()) {
+      if (
+        peerWs !== ws &&
+        peerSession.speakerOn &&
+        peerWs.readyState === peerWs.OPEN &&
+        peerWs.bufferedAmount < 65536
+      ) {
+        peerWs.send(outFrame, { binary: true });
+      }
+    }
+  }
+
   public relayVoiceSignal(
     ws: WebSocket,
     targetPeerId: string,

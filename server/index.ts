@@ -52,7 +52,17 @@ function extractClientIp(req: http.IncomingMessage): string {
 wss.on('connection', (ws, req) => {
   const clientIp = extractClientIp(req);
 
-  ws.on('message', (raw) => {
+  ws.on('message', (raw, isBinary) => {
+    if (isBinary) {
+      const buf = Buffer.isBuffer(raw)
+        ? raw
+        : Array.isArray(raw)
+          ? Buffer.concat(raw)
+          : Buffer.from(raw);
+      roomManager.relayVoiceAudio(ws, buf);
+      return;
+    }
+
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw.toString());
