@@ -35,7 +35,7 @@ if (fs.existsSync(DIST_DIR)) {
 }
 
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 16 * 1024 });
+const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 64 * 1024 });
 const roomManager = new RoomManager();
 
 function extractClientIp(req: http.IncomingMessage): string {
@@ -99,8 +99,23 @@ wss.on('connection', (ws, req) => {
         case 'TRANSFER_HOST':
           roomManager.transferHost(ws, msg.targetClientId);
           break;
+        case 'UPDATE_GAME_OPTIONS':
+          roomManager.updateGameOptions(ws, msg.options);
+          break;
         case 'START_DRAW':
           roomManager.startDraw(ws);
+          break;
+        case 'PICK_LANE':
+          roomManager.pickLane(ws, msg.lane, msg.targetPlayerId);
+          break;
+        case 'START_HERO_DRAW':
+          roomManager.startHeroDraw(ws);
+          break;
+        case 'REROLL_HERO_DRAW':
+          roomManager.rerollHeroDraw(ws);
+          break;
+        case 'FINISH_LANE_PICK':
+          roomManager.finishLanePick(ws);
           break;
         case 'REROLL_DRAW':
           roomManager.rerollDraw(ws);
@@ -119,6 +134,15 @@ wss.on('connection', (ws, req) => {
           break;
         case 'UPDATE_PAIRING_CONTROL':
           roomManager.updatePairingControl(ws, msg.config);
+          break;
+        case 'UPDATE_HERO_CONTROL':
+          roomManager.updateHeroControl(ws, msg.config);
+          break;
+        case 'VOICE_STATE':
+          roomManager.updateVoiceState(ws, msg.micOn, msg.speakerOn);
+          break;
+        case 'VOICE_SIGNAL':
+          roomManager.relayVoiceSignal(ws, msg.targetPeerId, msg.signal);
           break;
         default:
           ws.send(JSON.stringify({ type: 'ERROR', message: '不支持的操作类型' }));

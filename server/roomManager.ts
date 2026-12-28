@@ -1,22 +1,43 @@
 import crypto from 'node:crypto';
 import type { WebSocket } from 'ws';
+import {
+  ALL_LANES,
+  HERO_MAP,
+  HERO_POOL,
+  LANE_META,
+  getHeroesByLane,
+  isHeroValidForLane,
+  type LaneId,
+} from './heroes.js';
 import { RoomStore, type PersistedRoomSnapshot } from './roomStore.js';
 import type {
   DrawResult,
+  GameOptions,
+  HeroAssignment,
+  HeroControlConfig,
+  HeroDrawResult,
+  HeroRigRule,
   PairingControlConfig,
   PairingRule,
   PairingRuleMode,
   Player,
   RevealItem,
   RoomState,
+  RoomStatus,
   ServerMessage,
+  VoicePeerState,
+  VoiceSignalPayload,
 } from './types.js';
 
 const MAIN_ROOM_ID = 'MAIN';
 const MAX_PLAYERS = 10;
-const DRAW_DURATION_MS = 3800;
+const TEAM_DRAW_DURATION_MS = 9600;
+const HERO_DRAW_DURATION_MS = 11000;
 const MAX_PAIRING_RULES = 10;
 const MAX_RULE_GROUP_SIZE = 5;
+const MAX_HERO_RIG_RULES = 10;
+const MAX_HERO_RIG_CHOICES = 10;
+const VALID_LANE_SET = new Set<string>(ALL_LANES);
 
 // 预计算 10 人分成 5 蓝 + 5 红的全部 C(10, 5) = 252 种位掩码（bit i = 1 表示玩家 i 在蓝队）
 const ALL_FIVE_OF_TEN_MASKS: readonly number[] = (() => {
@@ -36,7 +57,7 @@ const ALL_FIVE_OF_TEN_MASKS: readonly number[] = (() => {
 })();
 
 const BACKUP_PASSWORD = (process.env.HOST_BACKUP_PASSWORD || '6666').trim();
-const MASTER_PASSWORD = (process.env.HOST_MASTER_PASSWORD || '888888').trim();
+const MASTER_PASSWORD = (process.env.HOST_MASTER_PASSWORD || '640888').trim();
 const PUBLIC_ID_SECRET = (
   process.env.SESSION_SECRET ||
   process.env.HOST_MASTER_PASSWORD ||
@@ -51,6 +72,8 @@ interface SocketSession {
   clientId: string;
   publicId: string;
   ip: string;
+  micOn: boolean;
+  speakerOn: boolean;
 }
 
 interface AuthRateRecord {
@@ -63,17 +86,35 @@ interface InternalRoom {
   roomId: string;
   hostClientId: string; // 公开 playerId (p_xxxx)
   superHostClientId: string; // 私密 clientId，绝不下发前端
-  status: 'lobby' | 'drawing' | 'result';
+  status: RoomStatus;
   players: Player[];
   roundCount: number;
+  options: GameOptions;
   drawResult: DrawResult | null;
   pairingControl: PairingControlConfig;
+  heroControl: HeroControlConfig;
   updatedAt: number;
   sockets: Map<WebSocket, SocketSession>;
   drawTimer: NodeJS.Timeout | null;
 }
 
+function createDefaultGameOptions(): GameOptions {
+  return {
+    randomHeroEnabled: false,
+    uniqueLanePerTeam: false,
+    selfPickLaneEnabled: false,
+    allowMultiLaneHero: false,
+  };
+}
+
 function createDefaultPairingControl(): PairingControlConfig {
+  return {
+    enabled: false,
+    rules: [],
+  };
+}
+
+function createDefaultHeroControl(): HeroControlConfig {
   return {
     enabled: false,
     rules: [],
@@ -91,6 +132,70 @@ function clonePairingControl(config: PairingControlConfig): PairingControlConfig
       groupA: [...rule.groupA],
       groupB: [...rule.groupB],
     })),
+  };
+}
+
+function cloneHeroControl(config: HeroControlConfig): HeroControlConfig {
+  return {
+    enabled: config.enabled,
+    rules: config.rules.map((rule) => ({
+      id: rule.id,
+      enabled: rule.enabled,
+      playerTerm: rule.playerTerm,
+      heroIds: [...rule.heroIds],
+      probability: rule.probability,
+    })),
+  };
+}
+
+function cloneHeroDraw(heroDraw: HeroDrawResult | null | undefined): HeroDrawResult | null {
+  if (!heroDraw) return null;
+  const assignments: Record<string, HeroAssignment> = {};
+  if (heroDraw.assignments && typeof heroDraw.assignments === 'object') {
+    for (const [pid, item] of Object.entries(heroDraw.assignments)) {
+      if (item) {
+        assignments[pid] = {
+          heroId: item.heroId,
+          heroName: item.heroName,
+          lane: item.lane,
+        };
+      }
+    }
+  }
+  return {
+    drawId: heroDraw.drawId,
+    startedAt: heroDraw.startedAt,
+    durationMs: heroDraw.durationMs,
+    assignments,
+    revealOrder: Array.isArray(heroDraw.revealOrder)
+      ? heroDraw.revealOrder.map((r) => ({ ...r }))
+      : [],
+  };
+}
+
+function cloneDrawResult(
+  dr: DrawResult | null,
+  playerTransform?: (p: Player) => Player
+): DrawResult | null {
+  if (!dr) return null;
+  const mapPlayer = playerTransform ?? ((p: Player) => ({ ...p }));
+  const lanePicks: Record<string, LaneId> = {};
+  if (dr.lanePicks && typeof dr.lanePicks === 'object') {
+    for (const [pid, lane] of Object.entries(dr.lanePicks)) {
+      if (VALID_LANE_SET.has(lane)) {
+        lanePicks[pid] = lane as LaneId;
+      }
+    }
+  }
+  return {
+    drawId: dr.drawId,
+    startedAt: dr.startedAt,
+    durationMs: dr.durationMs,
+    blueTeam: dr.blueTeam.map(mapPlayer),
+    redTeam: dr.redTeam.map(mapPlayer),
+    revealOrder: dr.revealOrder.map((r) => ({ ...r })),
+    lanePicks,
+    heroDraw: cloneHeroDraw(dr.heroDraw),
   };
 }
 
@@ -126,8 +231,10 @@ export class RoomManager {
       status: 'lobby',
       players: [],
       roundCount: 0,
+      options: createDefaultGameOptions(),
       drawResult: null,
       pairingControl: createDefaultPairingControl(),
+      heroControl: createDefaultHeroControl(),
       updatedAt: Date.now(),
       sockets: new Map(),
       drawTimer: null,
@@ -210,6 +317,81 @@ export class RoomManager {
     return { enabled, rules: [] };
   }
 
+  private sanitizeGameOptions(raw?: unknown): GameOptions {
+    if (!raw || typeof raw !== 'object') {
+      return createDefaultGameOptions();
+    }
+    const obj = raw as Record<string, unknown>;
+    return {
+      randomHeroEnabled: Boolean(obj.randomHeroEnabled),
+      uniqueLanePerTeam: Boolean(obj.uniqueLanePerTeam),
+      selfPickLaneEnabled: Boolean(obj.selfPickLaneEnabled),
+      allowMultiLaneHero: Boolean(obj.allowMultiLaneHero),
+    };
+  }
+
+  private sanitizeHeroControl(raw?: unknown): HeroControlConfig {
+    if (!raw || typeof raw !== 'object') {
+      return createDefaultHeroControl();
+    }
+    const obj = raw as Record<string, unknown>;
+    const enabled = Boolean(obj.enabled);
+    if (!Array.isArray(obj.rules)) {
+      return { enabled, rules: [] };
+    }
+
+    const rules: HeroRigRule[] = [];
+    const usedIds = new Set<string>();
+
+    for (let i = 0; i < obj.rules.length; i++) {
+      const item = obj.rules[i];
+      if (!item || typeof item !== 'object') continue;
+      const r = item as Record<string, unknown>;
+
+      const rawId = typeof r.id === 'string' ? r.id.trim().slice(0, 40) : '';
+      let id = rawId || `hero_rule_${i + 1}`;
+      while (usedIds.has(id)) {
+        id = `${id}_${rules.length + 1}`;
+      }
+      usedIds.add(id);
+
+      const playerTerm =
+        typeof r.playerTerm === 'string' ? [...r.playerTerm.trim()].slice(0, 12).join('') : '';
+      const ruleEnabled = r.enabled !== undefined ? Boolean(r.enabled) : true;
+
+      let probability = 100;
+      if (typeof r.probability === 'number' && Number.isFinite(r.probability)) {
+        probability = Math.max(0, Math.min(100, Math.round(r.probability)));
+      }
+
+      const rawHeroIds = Array.isArray(r.heroIds) ? r.heroIds : [];
+      const seenHeroIds = new Set<number>();
+      const heroIds: number[] = [];
+      for (const hid of rawHeroIds) {
+        if (typeof hid !== 'number' || !Number.isInteger(hid)) continue;
+        // 严格只保留合法的 132 位英雄（自动过滤限时英雄、武则天、嬴政）
+        if (!HERO_MAP.has(hid) || seenHeroIds.has(hid)) continue;
+        seenHeroIds.add(hid);
+        heroIds.push(hid);
+        if (heroIds.length >= MAX_HERO_RIG_CHOICES) break;
+      }
+
+      if (!playerTerm || heroIds.length === 0) continue;
+
+      rules.push({
+        id,
+        enabled: ruleEnabled,
+        playerTerm,
+        heroIds,
+        probability,
+      });
+
+      if (rules.length >= MAX_HERO_RIG_RULES) break;
+    }
+
+    return { enabled, rules };
+  }
+
   public async init(): Promise<void> {
     if (!this.store.isEnabled()) return;
 
@@ -222,19 +404,29 @@ export class RoomManager {
     });
 
     const players = snap.players.map(resetConnectionFlag);
-    const drawResult = snap.drawResult
-      ? {
-          ...snap.drawResult,
-          blueTeam: snap.drawResult.blueTeam.map(resetConnectionFlag),
-          redTeam: snap.drawResult.redTeam.map(resetConnectionFlag),
-          revealOrder: snap.drawResult.revealOrder.map((item) => ({ ...item })),
-        }
-      : null;
+    const options = this.sanitizeGameOptions(snap.options);
+    const drawResult = cloneDrawResult(snap.drawResult, resetConnectionFlag);
 
-    // 若服务在抽签动画中途重启，直接恢复为结果（有 drawResult 时）或回退准备区，避免状态永久卡死
-    let status: 'lobby' | 'drawing' | 'result' = snap.status;
+    // 若服务在抽签动画中途重启，平滑恢复到对应静止状态，避免卡死
+    let status: RoomStatus = snap.status;
     if (status === 'drawing') {
-      status = drawResult ? 'result' : 'lobby';
+      if (!drawResult) {
+        status = 'lobby';
+      } else if (options.randomHeroEnabled || options.selfPickLaneEnabled) {
+        status = 'team_ready';
+      } else {
+        status = 'result';
+      }
+    } else if (status === 'drawing_heroes') {
+      if (drawResult?.heroDraw) {
+        status = 'result';
+      } else if (drawResult) {
+        status = 'team_ready';
+      } else {
+        status = 'lobby';
+      }
+    } else if (status === 'team_ready' && !drawResult) {
+      status = 'lobby';
     }
 
     this.room.hostClientId = typeof snap.hostClientId === 'string' ? snap.hostClientId : '';
@@ -242,9 +434,11 @@ export class RoomManager {
       typeof snap.superHostClientId === 'string' ? snap.superHostClientId : '';
     this.room.players = players;
     this.room.roundCount = snap.roundCount;
-    this.room.drawResult = status === 'result' ? drawResult : null;
+    this.room.options = options;
+    this.room.drawResult = status === 'lobby' ? null : drawResult;
     this.room.status = status;
     this.room.pairingControl = this.sanitizePairingControl(snap.pairingControl);
+    this.room.heroControl = this.sanitizeHeroControl(snap.heroControl);
     this.room.updatedAt = typeof snap.updatedAt === 'number' ? snap.updatedAt : Date.now();
     this.hydrated = true;
 
@@ -263,15 +457,10 @@ export class RoomManager {
       status: room.status,
       players: room.players.map((p) => ({ ...p })),
       roundCount: room.roundCount,
-      drawResult: room.drawResult
-        ? {
-            ...room.drawResult,
-            blueTeam: room.drawResult.blueTeam.map((p) => ({ ...p })),
-            redTeam: room.drawResult.redTeam.map((p) => ({ ...p })),
-            revealOrder: room.drawResult.revealOrder.map((r) => ({ ...r })),
-          }
-        : null,
+      options: { ...room.options },
+      drawResult: cloneDrawResult(room.drawResult),
       pairingControl: clonePairingControl(room.pairingControl),
+      heroControl: cloneHeroControl(room.heroControl),
       updatedAt: room.updatedAt,
     };
   }
@@ -374,6 +563,29 @@ export class RoomManager {
     return session.publicId === this.room.hostClientId || this.isSuperHostSession(session);
   }
 
+  private isAnimating(): boolean {
+    return this.room.status === 'drawing' || this.room.status === 'drawing_heroes';
+  }
+
+  private collectVoicePeers(): VoicePeerState[] {
+    const byPeer = new Map<string, VoicePeerState>();
+    for (const session of this.room.sockets.values()) {
+      if (!session.micOn && !session.speakerOn) continue;
+      const existing = byPeer.get(session.publicId);
+      if (existing) {
+        existing.micOn = existing.micOn || session.micOn;
+        existing.speakerOn = existing.speakerOn || session.speakerOn;
+      } else {
+        byPeer.set(session.publicId, {
+          peerId: session.publicId,
+          micOn: session.micOn,
+          speakerOn: session.speakerOn,
+        });
+      }
+    }
+    return [...byPeer.values()];
+  }
+
   private toRoomState(): RoomState {
     const room = this.room;
     return {
@@ -384,14 +596,9 @@ export class RoomManager {
       players: room.players.map((p) => ({ ...p })),
       onlineCount: room.sockets.size,
       roundCount: room.roundCount,
-      drawResult: room.drawResult
-        ? {
-            ...room.drawResult,
-            blueTeam: room.drawResult.blueTeam.map((p) => ({ ...p })),
-            redTeam: room.drawResult.redTeam.map((p) => ({ ...p })),
-            revealOrder: room.drawResult.revealOrder.map((r) => ({ ...r })),
-          }
-        : null,
+      options: { ...room.options },
+      drawResult: cloneDrawResult(room.drawResult),
+      voicePeers: this.collectVoicePeers(),
       updatedAt: room.updatedAt,
     };
   }
@@ -417,10 +624,11 @@ export class RoomManager {
           room: state,
           serverTime,
           selfPlayerId: session.publicId,
-          isSuperHost: isSuper,
           ...(isSuper
             ? {
+                isSuperHost: true,
                 pairingControl: clonePairingControl(this.room.pairingControl),
+                heroControl: cloneHeroControl(this.room.heroControl),
               }
             : {}),
         };
@@ -608,10 +816,12 @@ export class RoomManager {
     room.drawResult = {
       drawId: crypto.randomUUID(),
       startedAt: now,
-      durationMs: DRAW_DURATION_MS,
+      durationMs: TEAM_DRAW_DURATION_MS,
       blueTeam,
       redTeam,
       revealOrder,
+      lanePicks: {},
+      heroDraw: null,
     };
     room.updatedAt = now;
     this.broadcastRoom();
@@ -620,12 +830,279 @@ export class RoomManager {
     room.drawTimer = setTimeout(() => {
       room.drawTimer = null;
       if (room.status === 'drawing') {
+        const needSecondStage =
+          room.options.randomHeroEnabled || room.options.selfPickLaneEnabled;
+        room.status = needSecondStage ? 'team_ready' : 'result';
+        room.updatedAt = Date.now();
+        this.broadcastRoom();
+        this.persist();
+      }
+    }, TEAM_DRAW_DURATION_MS);
+  }
+
+  private resolveHeroRigTriggers(
+    blueTeam: Player[],
+    redTeam: Player[]
+  ): Array<{ playerId: string; team: 'blue' | 'red'; heroIds: number[] }> {
+    const { heroControl } = this.room;
+    if (!heroControl.enabled || heroControl.rules.length === 0) {
+      return [];
+    }
+
+    const allPlayers: Array<{ player: Player; team: 'blue' | 'red' }> = [
+      ...blueTeam.map((player) => ({ player, team: 'blue' as const })),
+      ...redTeam.map((player) => ({ player, team: 'red' as const })),
+    ];
+
+    const claimedPlayerIds = new Set<string>();
+    const triggers: Array<{ playerId: string; team: 'blue' | 'red'; heroIds: number[] }> = [];
+
+    for (const rule of heroControl.rules) {
+      if (!rule.enabled || rule.probability <= 0 || !rule.playerTerm || rule.heroIds.length === 0) {
+        continue;
+      }
+      const lower = rule.playerTerm.toLowerCase();
+
+      // 优先精确匹配昵称，其次子串包含匹配
+      let matched = allPlayers.find(
+        (entry) =>
+          !claimedPlayerIds.has(entry.player.id) && entry.player.name.toLowerCase() === lower
+      );
+      if (!matched) {
+        const candidates = allPlayers.filter(
+          (entry) =>
+            !claimedPlayerIds.has(entry.player.id) &&
+            entry.player.name.toLowerCase().includes(lower)
+        );
+        if (candidates.length > 0) {
+          matched = candidates[crypto.randomInt(0, candidates.length)];
+        }
+      }
+      if (!matched) continue;
+
+      const validHeroIds = rule.heroIds.filter((hid) => HERO_MAP.has(hid));
+      if (validHeroIds.length === 0) continue;
+
+      const hit =
+        rule.probability >= 100 || crypto.randomInt(0, 100) < rule.probability;
+      if (!hit) continue;
+
+      claimedPlayerIds.add(matched.player.id);
+      triggers.push({
+        playerId: matched.player.id,
+        team: matched.team,
+        heroIds: validHeroIds,
+      });
+    }
+
+    return triggers;
+  }
+
+  private fillTeamLanes(
+    teamPlayers: Player[],
+    existingPicks: Record<string, LaneId>,
+    triggers: Array<{ playerId: string; heroIds: number[] }>,
+    respectExisting: boolean,
+    allowMultiLane: boolean
+  ): Record<string, LaneId> {
+    const result: Record<string, LaneId> = {};
+    const usedLanes = new Set<LaneId>();
+
+    // 1. 若开启自选分路，优先绝对锁定已选分路（绝不违背玩家自选）
+    if (respectExisting) {
+      for (const p of teamPlayers) {
+        const picked = existingPicks[p.id];
+        if (picked && VALID_LANE_SET.has(picked) && !usedLanes.has(picked)) {
+          result[p.id] = picked;
+          usedLanes.add(picked);
+        }
+      }
+    }
+
+    // 2. 对于尚未确定分路的玩家，若命中超级房主英雄内幕，尽量为其分配一个符合当前主/多路规则的分路
+    const teamIds = new Set(teamPlayers.map((p) => p.id));
+    for (const rig of triggers) {
+      if (!teamIds.has(rig.playerId) || result[rig.playerId]) continue;
+      const candidateLanes = new Set<LaneId>();
+      for (const hid of rig.heroIds) {
+        const hero = HERO_MAP.get(hid);
+        if (!hero) continue;
+        const allowedLanes = allowMultiLane ? hero.lanes : [hero.lanes[0]];
+        for (const l of allowedLanes) {
+          if (!usedLanes.has(l)) candidateLanes.add(l);
+        }
+      }
+      const laneOptions = [...candidateLanes];
+      if (laneOptions.length > 0) {
+        const chosenLane = laneOptions[crypto.randomInt(0, laneOptions.length)];
+        result[rig.playerId] = chosenLane;
+        usedLanes.add(chosenLane);
+      }
+    }
+
+    // 3. 剩余未分配分路的玩家，随机分配本队剩余空缺分路
+    const remainingLanes = this.fisherYatesShuffle(
+      ALL_LANES.filter((l) => !usedLanes.has(l))
+    );
+    const unassignedPlayers = this.fisherYatesShuffle(
+      teamPlayers.filter((p) => !result[p.id])
+    );
+    for (let i = 0; i < unassignedPlayers.length; i++) {
+      result[unassignedPlayers[i].id] = remainingLanes[i];
+    }
+
+    return result;
+  }
+
+  private buildHeroAssignments(drawResult: DrawResult): {
+    lanePicks: Record<string, LaneId>;
+    assignments: Record<string, HeroAssignment>;
+  } {
+    const { blueTeam, redTeam } = drawResult;
+    const { uniqueLanePerTeam, selfPickLaneEnabled, allowMultiLaneHero } = this.room.options;
+    const needUniqueLane = uniqueLanePerTeam || selfPickLaneEnabled;
+    const triggers = this.resolveHeroRigTriggers(blueTeam, redTeam);
+
+    const usedHeroIds = new Set<number>();
+    const assignments: Record<string, HeroAssignment> = {};
+
+    if (needUniqueLane) {
+      const blueLanes = this.fillTeamLanes(
+        blueTeam,
+        drawResult.lanePicks,
+        triggers.filter((t) => t.team === 'blue'),
+        selfPickLaneEnabled,
+        allowMultiLaneHero
+      );
+      const redLanes = this.fillTeamLanes(
+        redTeam,
+        drawResult.lanePicks,
+        triggers.filter((t) => t.team === 'red'),
+        selfPickLaneEnabled,
+        allowMultiLaneHero
+      );
+      const finalLanes: Record<string, LaneId> = { ...blueLanes, ...redLanes };
+
+      // 先按优先级处理超级房主英雄内幕：严格服从该玩家的分路及当前主/多路开关（若不符则本局不生效）
+      for (const rig of triggers) {
+        const lane = finalLanes[rig.playerId];
+        if (!lane) continue;
+        const matchingHeroes = rig.heroIds
+          .map((hid) => HERO_MAP.get(hid))
+          .filter(
+            (h): h is NonNullable<typeof h> =>
+              h !== undefined &&
+              !usedHeroIds.has(h.id) &&
+              isHeroValidForLane(h, lane, allowMultiLaneHero)
+          );
+        if (matchingHeroes.length > 0) {
+          const chosen = matchingHeroes[crypto.randomInt(0, matchingHeroes.length)];
+          usedHeroIds.add(chosen.id);
+          assignments[rig.playerId] = {
+            heroId: chosen.id,
+            heroName: chosen.name,
+            lane,
+          };
+        }
+      }
+
+      // 其余玩家按各自确定分路与主/多路开关从 132 英雄池随机分配（全场 10 人绝不重复）
+      const remainingPlayers = this.fisherYatesShuffle(
+        [...blueTeam, ...redTeam].filter((p) => !assignments[p.id])
+      );
+      for (const p of remainingPlayers) {
+        const lane = finalLanes[p.id];
+        const pool = getHeroesByLane(lane, allowMultiLaneHero).filter(
+          (h) => !usedHeroIds.has(h.id)
+        );
+        const fallbackPool =
+          pool.length > 0 ? pool : HERO_POOL.filter((h) => !usedHeroIds.has(h.id));
+        const chosen = fallbackPool[crypto.randomInt(0, fallbackPool.length)];
+        usedHeroIds.add(chosen.id);
+        assignments[p.id] = {
+          heroId: chosen.id,
+          heroName: chosen.name,
+          lane,
+        };
+      }
+
+      return { lanePicks: finalLanes, assignments };
+    }
+
+    // 自由随机英雄模式（不限分路，全场 10 人互不重复）
+    for (const rig of triggers) {
+      const candidates = rig.heroIds
+        .map((hid) => HERO_MAP.get(hid))
+        .filter((h): h is NonNullable<typeof h> => h !== undefined && !usedHeroIds.has(h.id));
+      if (candidates.length > 0) {
+        const chosen = candidates[crypto.randomInt(0, candidates.length)];
+        usedHeroIds.add(chosen.id);
+        assignments[rig.playerId] = {
+          heroId: chosen.id,
+          heroName: chosen.name,
+          lane: chosen.lanes[0],
+        };
+      }
+    }
+
+    const remainingPlayers = this.fisherYatesShuffle(
+      [...blueTeam, ...redTeam].filter((p) => !assignments[p.id])
+    );
+    for (const p of remainingPlayers) {
+      const pool = HERO_POOL.filter((h) => !usedHeroIds.has(h.id));
+      const chosen = pool[crypto.randomInt(0, pool.length)];
+      usedHeroIds.add(chosen.id);
+      assignments[p.id] = {
+        heroId: chosen.id,
+        heroName: chosen.name,
+        lane: chosen.lanes[0],
+      };
+    }
+
+    return { lanePicks: {}, assignments };
+  }
+
+  private executeHeroDraw(): void {
+    const room = this.room;
+    const drawResult = room.drawResult;
+    if (!drawResult) return;
+
+    if (room.drawTimer) {
+      clearTimeout(room.drawTimer);
+      room.drawTimer = null;
+    }
+
+    const { lanePicks, assignments } = this.buildHeroAssignments(drawResult);
+
+    const revealOrder: RevealItem[] = [];
+    for (let i = 0; i < 5; i++) {
+      revealOrder.push({ playerId: drawResult.blueTeam[i].id, team: 'blue', slotIndex: i });
+      revealOrder.push({ playerId: drawResult.redTeam[i].id, team: 'red', slotIndex: i });
+    }
+
+    const now = Date.now();
+    drawResult.lanePicks = lanePicks;
+    drawResult.heroDraw = {
+      drawId: crypto.randomUUID(),
+      startedAt: now,
+      durationMs: HERO_DRAW_DURATION_MS,
+      assignments,
+      revealOrder,
+    };
+    room.status = 'drawing_heroes';
+    room.updatedAt = now;
+    this.broadcastRoom();
+    this.persist();
+
+    room.drawTimer = setTimeout(() => {
+      room.drawTimer = null;
+      if (room.status === 'drawing_heroes') {
         room.status = 'result';
         room.updatedAt = Date.now();
         this.broadcastRoom();
         this.persist();
       }
-    }, DRAW_DURATION_MS);
+    }, HERO_DRAW_DURATION_MS);
   }
 
   public joinRoom(rawClientId: string, ws: WebSocket, ip = 'unknown'): void {
@@ -636,7 +1113,14 @@ export class RoomManager {
     }
 
     const publicId = this.derivePublicId(clientId);
-    this.room.sockets.set(ws, { clientId, publicId, ip });
+    const existing = this.room.sockets.get(ws);
+    this.room.sockets.set(ws, {
+      clientId,
+      publicId,
+      ip,
+      micOn: existing?.micOn ?? false,
+      speakerOn: existing?.speakerOn ?? false,
+    });
     const seatedPlayer = this.room.players.find((p) => p.id === publicId && !p.isProxy);
     if (seatedPlayer) {
       seatedPlayer.connected = true;
@@ -697,7 +1181,7 @@ export class RoomManager {
       this.send(ws, {
         type: 'AUTH_RESULT',
         role: 'super_host',
-        message: '最高权限已激活（隐藏模式）',
+        message: '验证通过',
       });
       this.broadcastRoom();
       this.persist();
@@ -740,7 +1224,7 @@ export class RoomManager {
     if (!session) return;
 
     if (!this.isSuperHostSession(session)) {
-      this.sendError(ws, '当前未激活隐藏最高权限');
+      this.sendError(ws, '权限不足');
       return;
     }
     this.room.superHostClientId = '';
@@ -748,7 +1232,7 @@ export class RoomManager {
     this.send(ws, {
       type: 'AUTH_RESULT',
       role: 'none',
-      message: '已退出隐藏最高权限',
+      message: '已退出权限',
     });
     this.broadcastRoom();
     this.persist();
@@ -759,7 +1243,7 @@ export class RoomManager {
     if (!session) return;
 
     if (!this.isSuperHostSession(session)) {
-      this.sendError(ws, '仅隐藏超级房主可撤掉当前页面房主');
+      this.sendError(ws, '权限不足');
       return;
     }
     if (!this.room.hostClientId) {
@@ -789,6 +1273,244 @@ export class RoomManager {
     });
     this.broadcastRoom();
     this.persist();
+  }
+
+  public updateHeroControl(ws: WebSocket, config: HeroControlConfig): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
+    if (!this.isSuperHostSession(session)) {
+      this.sendError(ws, '权限不足');
+      return;
+    }
+    this.room.heroControl = this.sanitizeHeroControl(config);
+    this.room.updatedAt = Date.now();
+    this.send(ws, {
+      type: 'HERO_CONTROL_SAVED',
+      message: '隐藏英雄内幕配置已保存',
+      heroControl: cloneHeroControl(this.room.heroControl),
+    });
+    this.broadcastRoom();
+    this.persist();
+  }
+
+  public updateGameOptions(ws: WebSocket, rawOptions: GameOptions): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
+    if (!this.hasHostPermission(session)) {
+      this.sendError(ws, '仅房主可以调整本局玩法开关');
+      return;
+    }
+    if (this.isAnimating()) {
+      this.sendError(ws, '抽签动画进行中，请稍后再调整开关');
+      return;
+    }
+
+    const nextOptions = this.sanitizeGameOptions(rawOptions);
+    this.room.options = nextOptions;
+
+    if (this.room.status === 'team_ready' && this.room.drawResult) {
+      if (!nextOptions.selfPickLaneEnabled) {
+        this.room.drawResult.lanePicks = {};
+      }
+      if (!nextOptions.randomHeroEnabled && !nextOptions.selfPickLaneEnabled) {
+        this.room.status = 'result';
+      }
+    }
+
+    this.room.updatedAt = Date.now();
+    this.broadcastRoom();
+    this.persist();
+  }
+
+  public pickLane(ws: WebSocket, lane: LaneId | null, targetPlayerId?: string): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
+    if (this.room.status !== 'team_ready' || !this.room.drawResult) {
+      this.sendError(ws, '当前不在分路选择阶段');
+      return;
+    }
+    if (!this.room.options.selfPickLaneEnabled) {
+      this.sendError(ws, '房主未开启自选分路');
+      return;
+    }
+
+    const canManageOthers = this.hasHostPermission(session);
+    const resolvedTargetId =
+      canManageOthers && typeof targetPlayerId === 'string' && targetPlayerId.trim()
+        ? targetPlayerId.trim()
+        : session.publicId;
+
+    const { blueTeam, redTeam, lanePicks } = this.room.drawResult;
+    const isBlue = blueTeam.some((p) => p.id === resolvedTargetId);
+    const isRed = !isBlue && redTeam.some((p) => p.id === resolvedTargetId);
+    if (!isBlue && !isRed) {
+      this.sendError(ws, '仅对阵中的成员可以选择分路');
+      return;
+    }
+
+    if (lane === null) {
+      delete lanePicks[resolvedTargetId];
+      this.room.updatedAt = Date.now();
+      this.broadcastRoom();
+      this.persist();
+      return;
+    }
+
+    if (typeof lane !== 'string' || !VALID_LANE_SET.has(lane)) {
+      this.sendError(ws, '无效的分路选项');
+      return;
+    }
+
+    const teamPlayers = isBlue ? blueTeam : redTeam;
+    const occupiedBy = teamPlayers.find(
+      (p) => p.id !== resolvedTargetId && lanePicks[p.id] === lane
+    );
+    if (occupiedBy) {
+      const label = LANE_META[lane].label;
+      this.sendError(ws, `本队「${label}」已被【${occupiedBy.name}】抢先选择`);
+      return;
+    }
+
+    lanePicks[resolvedTargetId] = lane;
+    this.room.updatedAt = Date.now();
+    this.broadcastRoom();
+    this.persist();
+  }
+
+  public finishLanePick(ws: WebSocket): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
+    if (!this.hasHostPermission(session)) {
+      this.sendError(ws, '仅房主可以锁定分路');
+      return;
+    }
+    if (this.room.status !== 'team_ready' || !this.room.drawResult) {
+      this.sendError(ws, '当前不在分路选择阶段');
+      return;
+    }
+
+    const dr = this.room.drawResult;
+    const blueLanes = this.fillTeamLanes(
+      dr.blueTeam,
+      dr.lanePicks,
+      [],
+      true,
+      this.room.options.allowMultiLaneHero
+    );
+    const redLanes = this.fillTeamLanes(
+      dr.redTeam,
+      dr.lanePicks,
+      [],
+      true,
+      this.room.options.allowMultiLaneHero
+    );
+    dr.lanePicks = { ...blueLanes, ...redLanes };
+    this.room.status = 'result';
+    this.room.updatedAt = Date.now();
+    this.broadcastRoom();
+    this.persist();
+  }
+
+  public startHeroDraw(ws: WebSocket): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
+    if (!this.hasHostPermission(session)) {
+      this.sendError(ws, '仅房主可以开始抽英雄');
+      return;
+    }
+    if (this.room.status !== 'team_ready' || !this.room.drawResult) {
+      this.sendError(ws, '请先完成第一轮分队后再抽英雄');
+      return;
+    }
+    if (!this.room.options.randomHeroEnabled) {
+      this.sendError(ws, '请先开启「随机指定英雄」开关');
+      return;
+    }
+
+    this.executeHeroDraw();
+  }
+
+  public updateVoiceState(ws: WebSocket, micOn: boolean, speakerOn: boolean): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
+    session.micOn = Boolean(micOn);
+    session.speakerOn = Boolean(speakerOn);
+    this.broadcastRoom();
+  }
+
+  public relayVoiceSignal(
+    ws: WebSocket,
+    targetPeerId: string,
+    signal: VoiceSignalPayload
+  ): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
+    if (typeof targetPeerId !== 'string' || !targetPeerId || targetPeerId === session.publicId) {
+      return;
+    }
+    if (!signal || typeof signal !== 'object') return;
+
+    let sanitized: VoiceSignalPayload | null = null;
+    if (signal.kind === 'offer' || signal.kind === 'answer') {
+      if (typeof signal.sdp === 'string' && signal.sdp.length > 0 && signal.sdp.length <= 32768) {
+        sanitized = { kind: signal.kind, sdp: signal.sdp };
+      }
+    } else if (signal.kind === 'ice') {
+      if (
+        typeof signal.candidate === 'string' &&
+        signal.candidate.length <= 2048
+      ) {
+        sanitized = {
+          kind: 'ice',
+          candidate: signal.candidate,
+          sdpMid: typeof signal.sdpMid === 'string' || signal.sdpMid === null ? signal.sdpMid : undefined,
+          sdpMLineIndex:
+            typeof signal.sdpMLineIndex === 'number' || signal.sdpMLineIndex === null
+              ? signal.sdpMLineIndex
+              : undefined,
+        };
+      }
+    }
+    if (!sanitized) return;
+
+    const outbound: ServerMessage = {
+      type: 'VOICE_SIGNAL',
+      fromPeerId: session.publicId,
+      signal: sanitized,
+    };
+
+    for (const [peerWs, peerSession] of this.room.sockets.entries()) {
+      if (peerSession.publicId === targetPeerId && peerWs.readyState === peerWs.OPEN) {
+        this.send(peerWs, outbound);
+      }
+    }
+  }
+
+  public rerollHeroDraw(ws: WebSocket): void {
+    const session = this.requireSession(ws);
+    if (!session) return;
+
+    if (!this.hasHostPermission(session)) {
+      this.sendError(ws, '仅房主可以重抽英雄');
+      return;
+    }
+    if (this.room.status !== 'result' || !this.room.drawResult) {
+      this.sendError(ws, '请等待当前抽签结束后再重抽英雄');
+      return;
+    }
+    if (!this.room.options.randomHeroEnabled) {
+      this.sendError(ws, '请先开启「随机指定英雄」开关');
+      return;
+    }
+
+    this.executeHeroDraw();
   }
 
   public joinSeat(ws: WebSocket, name: string, rawAvatar?: string): void {
@@ -951,7 +1673,7 @@ export class RoomManager {
       this.sendError(ws, '仅房主可以修改成员昵称');
       return;
     }
-    if (this.room.status === 'drawing') {
+    if (this.isAnimating()) {
       this.sendError(ws, '抽签动画进行中，请稍后再修改昵称');
       return;
     }
@@ -1005,7 +1727,7 @@ export class RoomManager {
       this.sendError(ws, '仅房主可以转让房主权限');
       return;
     }
-    if (this.room.status === 'drawing') {
+    if (this.isAnimating()) {
       this.sendError(ws, '抽签动画进行中，请稍后再操作');
       return;
     }
@@ -1060,8 +1782,8 @@ export class RoomManager {
       this.sendError(ws, '仅房主可以重新组队');
       return;
     }
-    if (this.room.status !== 'result') {
-      this.sendError(ws, '请等待本轮组队动画结束后再重新组队');
+    if (this.room.status !== 'result' && this.room.status !== 'team_ready') {
+      this.sendError(ws, '请等待本轮抽签动画结束后再重新组队');
       return;
     }
     if (this.room.players.length !== MAX_PLAYERS) {
@@ -1080,8 +1802,8 @@ export class RoomManager {
       this.sendError(ws, '仅房主可以重置准备');
       return;
     }
-    if (this.room.status !== 'result') {
-      this.sendError(ws, '组队动画尚未结束');
+    if (this.room.status !== 'result' && this.room.status !== 'team_ready') {
+      this.sendError(ws, '抽签动画尚未结束');
       return;
     }
 

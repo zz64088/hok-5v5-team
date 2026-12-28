@@ -1,4 +1,11 @@
-import type { DrawResult, PairingControlConfig, Player } from './types.js';
+import type {
+  DrawResult,
+  GameOptions,
+  HeroControlConfig,
+  PairingControlConfig,
+  Player,
+  RoomStatus,
+} from './types.js';
 
 const REQUEST_TIMEOUT_MS = 5000;
 const DEFAULT_KEY = 'hok5v5:room:MAIN';
@@ -8,11 +15,13 @@ export interface PersistedRoomSnapshot {
   roomId: string;
   hostClientId: string;
   superHostClientId: string;
-  status: 'lobby' | 'drawing' | 'result';
+  status: RoomStatus;
   players: Player[];
   roundCount: number;
+  options?: GameOptions;
   drawResult: DrawResult | null;
   pairingControl?: PairingControlConfig;
+  heroControl?: HeroControlConfig;
   updatedAt: number;
 }
 
@@ -75,7 +84,13 @@ export class RoomStore {
     const snap = value as Partial<PersistedRoomSnapshot>;
     if (snap.roomId !== 'MAIN') return false;
     if (!Array.isArray(snap.players)) return false;
-    if (snap.status !== 'lobby' && snap.status !== 'drawing' && snap.status !== 'result') {
+    if (
+      snap.status !== 'lobby' &&
+      snap.status !== 'drawing' &&
+      snap.status !== 'team_ready' &&
+      snap.status !== 'drawing_heroes' &&
+      snap.status !== 'result'
+    ) {
       return false;
     }
     if (typeof snap.roundCount !== 'number' || !Number.isFinite(snap.roundCount)) {
