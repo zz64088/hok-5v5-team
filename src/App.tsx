@@ -13,7 +13,6 @@ import type {
   HeroControlConfig,
   LaneId,
   PairingControlConfig,
-  VoiceSignalPayload,
 } from './types';
 import {
   getSavedMuteState,
@@ -29,9 +28,7 @@ export function App() {
   const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
   const [toast, setToast] = useState<ToastData | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const voiceSignalHandlerRef = useRef<
-    ((fromPeerId: string, signal: VoiceSignalPayload) => void) | null
-  >(null);
+  const binaryVoiceHandlerRef = useRef<((data: ArrayBuffer) => void) | null>(null);
 
   const { wechatEnabled, wxUser, startWechatAuth } = useWechatAuth();
 
@@ -69,12 +66,9 @@ export function App() {
     [showToast]
   );
 
-  const handleVoiceSignalBridge = useCallback(
-    (fromPeerId: string, signal: VoiceSignalPayload) => {
-      voiceSignalHandlerRef.current?.(fromPeerId, signal);
-    },
-    []
-  );
+  const handleBinaryMessageBridge = useCallback((data: ArrayBuffer) => {
+    binaryVoiceHandlerRef.current?.(data);
+  }, []);
 
   const {
     clientId,
@@ -86,33 +80,34 @@ export function App() {
     connectionStatus,
     serverTimeOffset,
     sendMessage,
+    sendBinary,
   } = useRoomSocket({
     onError: handleSocketError,
     onAuthResult: handleAuthResult,
     onPairingControlSaved: handleControlSaved,
     onHeroControlSaved: handleControlSaved,
-    onVoiceSignal: handleVoiceSignalBridge,
+    onBinaryMessage: handleBinaryMessageBridge,
   });
 
   const {
     micOn,
     speakerOn,
     micBusy,
+    micLevel,
     speakingPeerIds,
     toggleMic,
     toggleSpeaker,
-    handleVoiceSignal,
+    handleBinaryVoiceFrame,
   } = useVoiceChat({
     clientId,
     selfPeerId: selfPlayerId,
-    voicePeers: room?.voicePeers ?? [],
+    connectionStatus,
     sendMessage,
+    sendBinary,
     onToast: showToast,
   });
 
-  voiceSignalHandlerRef.current = (fromPeerId, signal) => {
-    void handleVoiceSignal(fromPeerId, signal);
-  };
+  binaryVoiceHandlerRef.current = handleBinaryVoiceFrame;
 
   const canControl = Boolean(room && (room.hostClientId === selfPlayerId || isSuperHost));
 
@@ -299,6 +294,7 @@ export function App() {
             micOn={micOn}
             speakerOn={speakerOn}
             micBusy={micBusy}
+            micLevel={micLevel}
             speakingPeerIds={speakingPeerIds}
             onToggleMute={handleToggleMute}
             onToggleMic={handleToggleMicClick}
