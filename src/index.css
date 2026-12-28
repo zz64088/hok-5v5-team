@@ -11,28 +11,40 @@
   }
 }
 
-/* 峡谷舞台光束与菱格纹理背景 */
+/* 职业赛事舞台激光光束与精密战术网格背景 */
 .arena-bg {
   position: relative;
-  background-color: #060a13;
+  background-color: #050811;
   background-image:
-    radial-gradient(ellipse 85% 42% at 50% -8%, rgba(230, 190, 83, 0.2), transparent 68%),
-    linear-gradient(125deg, rgba(14, 165, 233, 0.13) 0%, transparent 42%),
-    linear-gradient(235deg, rgba(244, 63, 94, 0.13) 0%, transparent 42%),
+    radial-gradient(ellipse 90% 36% at 50% -6%, rgba(245, 200, 82, 0.24), transparent 65%),
+    radial-gradient(ellipse 55% 40% at 8% 12%, rgba(14, 165, 233, 0.18), transparent 62%),
+    radial-gradient(ellipse 55% 40% at 92% 12%, rgba(244, 63, 94, 0.18), transparent 62%),
+    linear-gradient(180deg, rgba(11, 18, 36, 0.65) 0%, rgba(5, 8, 17, 0.96) 55%, #04070f 100%),
     repeating-linear-gradient(
       60deg,
-      rgba(212, 175, 55, 0.028) 0px,
-      rgba(212, 175, 55, 0.028) 1px,
+      rgba(230, 190, 83, 0.032) 0px,
+      rgba(230, 190, 83, 0.032) 1px,
       transparent 1px,
-      transparent 28px
+      transparent 26px
     ),
     repeating-linear-gradient(
       -60deg,
-      rgba(56, 189, 248, 0.022) 0px,
-      rgba(56, 189, 248, 0.022) 1px,
+      rgba(56, 189, 248, 0.026) 0px,
+      rgba(56, 189, 248, 0.026) 1px,
       transparent 1px,
-      transparent 28px
+      transparent 26px
     );
+}
+
+/* 赛事级主舞台金属镶边面板 */
+.esports-stage-card {
+  position: relative;
+  border-color: rgba(235, 194, 88, 0.5);
+  box-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.6),
+    0 0 30px rgba(212, 175, 55, 0.14),
+    inset 0 1px 0 rgba(255, 244, 200, 0.28),
+    inset 0 -1px 0 rgba(212, 175, 55, 0.16);
 }
 
 /* 斜切战甲边框 */
@@ -264,6 +276,66 @@
 
 .animate-vs-pulse {
   animation: vsPulse 1.6s ease-in-out infinite;
+}
+
+/* 即将揭晓目标槽位的悬念金光脉冲 */
+@keyframes focusPulse {
+  0%,
+  100% {
+    border-color: rgba(251, 191, 36, 0.45);
+    box-shadow: 0 0 8px rgba(251, 191, 36, 0.25);
+  }
+  50% {
+    border-color: rgba(253, 224, 71, 0.98);
+    box-shadow: 0 0 20px rgba(251, 191, 36, 0.72), inset 0 0 10px rgba(251, 191, 36, 0.22);
+  }
+}
+
+.animate-focus-pulse {
+  animation: focusPulse 0.65s ease-in-out infinite;
+}
+
+/* 第二轮英雄锁定弹入特效 */
+@keyframes heroLockPop {
+  0% {
+    opacity: 0.4;
+    transform: scale(0.84);
+    box-shadow: 0 0 26px rgba(250, 204, 21, 0.95);
+  }
+  55% {
+    opacity: 1;
+    transform: scale(1.06);
+    box-shadow: 0 0 18px rgba(250, 204, 21, 0.65);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+    box-shadow: none;
+  }
+}
+
+.animate-hero-lock {
+  animation: heroLockPop 0.55s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* 顶部赛事聚光灯英雄大揭晓卡弹入 */
+@keyframes spotlightPop {
+  0% {
+    opacity: 0;
+    transform: scale(0.9) translateY(6px);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.03) translateY(0);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.animate-spotlight-pop {
+  animation: spotlightPop 0.36s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .safe-bottom {

@@ -1,19 +1,37 @@
 import { useCallback, useRef, useState } from 'react';
 import { ArenaStage } from './components/ArenaStage';
+import { GameOptionsBar } from './components/GameOptionsBar';
 import { HostPasswordModal } from './components/HostPasswordModal';
 import { RoomHeader } from './components/RoomHeader';
 import { Toast, type ToastData } from './components/Toast';
 import { WaitingArea } from './components/WaitingArea';
 import { saveNickname, useRoomSocket } from './hooks/useRoomSocket';
+import { useVoiceChat } from './hooks/useVoiceChat';
 import { useWechatAuth } from './hooks/useWechatAuth';
-import type { PairingControlConfig } from './types';
-import { getSavedMuteState, saveMuteState, unlockAudio } from './utils/soundFx';
+import type {
+  GameOptions,
+  HeroControlConfig,
+  LaneId,
+  PairingControlConfig,
+  VoiceSignalPayload,
+} from './types';
+import {
+  getSavedMuteState,
+  playLaneLock,
+  playSeatJoin,
+  playUiToggle,
+  saveMuteState,
+  unlockAudio,
+} from './utils/soundFx';
 
 export function App() {
   const [muted, setMuted] = useState<boolean>(() => getSavedMuteState());
   const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
   const [toast, setToast] = useState<ToastData | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const voiceSignalHandlerRef = useRef<
+    ((fromPeerId: string, signal: VoiceSignalPayload) => void) | null
+  >(null);
 
   const { wechatEnabled, wxUser, startWechatAuth } = useWechatAuth();
 
@@ -44,11 +62,18 @@ export function App() {
     [showToast]
   );
 
-  const handlePairingControlSaved = useCallback(
+  const handleControlSaved = useCallback(
     (message: string) => {
       showToast('success', message);
     },
     [showToast]
+  );
+
+  const handleVoiceSignalBridge = useCallback(
+    (fromPeerId: string, signal: VoiceSignalPayload) => {
+      voiceSignalHandlerRef.current?.(fromPeerId, signal);
+    },
+    []
   );
 
   const {
@@ -57,14 +82,39 @@ export function App() {
     room,
     isSuperHost,
     pairingControl,
+    heroControl,
     connectionStatus,
     serverTimeOffset,
     sendMessage,
   } = useRoomSocket({
     onError: handleSocketError,
     onAuthResult: handleAuthResult,
-    onPairingControlSaved: handlePairingControlSaved,
+    onPairingControlSaved: handleControlSaved,
+    onHeroControlSaved: handleControlSaved,
+    onVoiceSignal: handleVoiceSignalBridge,
   });
+
+  const {
+    micOn,
+    speakerOn,
+    micBusy,
+    speakingPeerIds,
+    toggleMic,
+    toggleSpeaker,
+    handleVoiceSignal,
+  } = useVoiceChat({
+    clientId,
+    selfPeerId: selfPlayerId,
+    voicePeers: room?.voicePeers ?? [],
+    sendMessage,
+    onToast: showToast,
+  });
+
+  voiceSignalHandlerRef.current = (fromPeerId, signal) => {
+    void handleVoiceSignal(fromPeerId, signal);
+  };
+
+  const canControl = Boolean(room && (room.hostClientId === selfPlayerId || isSuperHost));
 
   const handleToggleMute = () => {
     const next = !muted;
@@ -72,14 +122,28 @@ export function App() {
     saveMuteState(next);
     if (!next) {
       unlockAudio();
-      showToast('success', '已开启抽签音效');
+      playUiToggle(true, false);
+      showToast('success', '已开启赛事音效');
     } else {
-      showToast('success', '已静音');
+      showToast('success', '已静音赛事音效');
     }
+  };
+
+  const handleToggleMicClick = () => {
+    unlockAudio();
+    playUiToggle(!micOn, muted);
+    void toggleMic();
+  };
+
+  const handleToggleSpeakerClick = () => {
+    unlockAudio();
+    playUiToggle(!speakerOn, muted);
+    toggleSpeaker();
   };
 
   const handleJoinSeat = (name: string) => {
     unlockAudio();
+    playSeatJoin(muted);
     saveNickname(name);
     sendMessage({
       type: 'JOIN_SEAT',
@@ -95,6 +159,7 @@ export function App() {
 
   const handleAddProxyPlayer = (name: string) => {
     unlockAudio();
+    playSeatJoin(muted);
     sendMessage({ type: 'ADD_PROXY_PLAYER', clientId, name });
   };
 
@@ -128,9 +193,49 @@ export function App() {
     sendMessage({ type: 'UPDATE_PAIRING_CONTROL', clientId, config });
   };
 
+  const handleUpdateHeroControl = (config: HeroControlConfig) => {
+    sendMessage({ type: 'UPDATE_HERO_CONTROL', clientId, config });
+  };
+
+  const handleUpdateGameOptions = (options: GameOptions) => {
+    unlockAudio();
+    const anyChangedOn =
+      room &&
+      ((options.randomHeroEnabled && !room.options.randomHeroEnabled) ||
+        (options.uniqueLanePerTeam && !room.options.uniqueLanePerTeam) ||
+        (options.selfPickLaneEnabled && !room.options.selfPickLaneEnabled) ||
+        (options.allowMultiLaneHero && !room.options.allowMultiLaneHero));
+    playUiToggle(Boolean(anyChangedOn), muted);
+    sendMessage({ type: 'UPDATE_GAME_OPTIONS', clientId, options });
+  };
+
+  const handlePickLane = (lane: LaneId | null, targetPlayerId?: string) => {
+    unlockAudio();
+    if (lane) {
+      playLaneLock(muted);
+    } else {
+      playUiToggle(false, muted);
+    }
+    sendMessage({ type: 'PICK_LANE', clientId, lane, targetPlayerId });
+  };
+
   const handleStartDraw = () => {
     unlockAudio();
     sendMessage({ type: 'START_DRAW', clientId });
+  };
+
+  const handleStartHeroDraw = () => {
+    unlockAudio();
+    sendMessage({ type: 'START_HERO_DRAW', clientId });
+  };
+
+  const handleRerollHeroDraw = () => {
+    unlockAudio();
+    sendMessage({ type: 'REROLL_HERO_DRAW', clientId });
+  };
+
+  const handleFinishLanePick = () => {
+    sendMessage({ type: 'FINISH_LANE_PICK', clientId });
   };
 
   const handleRerollDraw = () => {
@@ -165,19 +270,24 @@ export function App() {
       <HostPasswordModal
         open={authModalOpen}
         isSuperHost={isSuperHost}
+        hostClientId={room?.hostClientId ?? ''}
+        isAnimating={room?.status === 'drawing' || room?.status === 'drawing_heroes'}
         pairingControl={pairingControl}
+        heroControl={heroControl}
         players={room?.players ?? []}
         onClose={() => setAuthModalOpen(false)}
         onSubmitPassword={handleSubmitPassword}
         onClearSuperHost={handleClearSuperHost}
+        onRevokeHost={handleRevokeHost}
         onUpdatePairingControl={handleUpdatePairingControl}
+        onUpdateHeroControl={handleUpdateHeroControl}
       />
 
       {!room ? (
         <div className="mx-auto flex min-h-dvh max-w-md flex-col items-center justify-center gap-3 px-4 text-center">
           <div className="h-10 w-10 animate-spin rounded-full border-2 border-amber-400/30 border-t-amber-300" />
           <p className="text-sm font-bold text-amber-200">
-            正在连接王者 5V5 组队大厅...
+            正在连接王者 5V5 峡谷赛场...
           </p>
         </div>
       ) : (
@@ -186,8 +296,13 @@ export function App() {
             room={room}
             connectionStatus={connectionStatus}
             muted={muted}
-            isSuperHost={isSuperHost}
+            micOn={micOn}
+            speakerOn={speakerOn}
+            micBusy={micBusy}
+            speakingPeerIds={speakingPeerIds}
             onToggleMute={handleToggleMute}
+            onToggleMic={handleToggleMicClick}
+            onToggleSpeaker={handleToggleSpeakerClick}
             onOpenHostAuth={() => setAuthModalOpen(true)}
             onCopyInvite={handleCopyInvite}
           />
@@ -195,15 +310,25 @@ export function App() {
           <ArenaStage
             room={room}
             clientId={selfPlayerId}
+            canControl={canControl}
             serverTimeOffset={serverTimeOffset}
             muted={muted}
+            onPickLane={handlePickLane}
             onCopyReport={handleCopyReport}
+          />
+
+          <GameOptionsBar
+            options={room.options}
+            status={room.status}
+            canControl={canControl}
+            onUpdateOptions={handleUpdateGameOptions}
           />
 
           <WaitingArea
             room={room}
             clientId={selfPlayerId}
             isSuperHost={isSuperHost}
+            speakingPeerIds={speakingPeerIds}
             wxUser={wxUser}
             wechatEnabled={wechatEnabled}
             onStartWechatAuth={startWechatAuth}
@@ -215,6 +340,9 @@ export function App() {
             onTransferHost={handleTransferHost}
             onRevokeHost={handleRevokeHost}
             onStartDraw={handleStartDraw}
+            onStartHeroDraw={handleStartHeroDraw}
+            onRerollHeroDraw={handleRerollHeroDraw}
+            onFinishLanePick={handleFinishLanePick}
             onRerollDraw={handleRerollDraw}
             onBackToLobby={handleBackToLobby}
           />
