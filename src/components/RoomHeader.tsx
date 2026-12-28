@@ -23,6 +23,7 @@ interface RoomHeaderProps {
   micOn: boolean;
   speakerOn: boolean;
   micBusy: boolean;
+  micLevel: number;
   speakingPeerIds: string[];
   onToggleMute: () => void;
   onToggleMic: () => void;
@@ -38,6 +39,7 @@ export function RoomHeader({
   micOn,
   speakerOn,
   micBusy,
+  micLevel,
   speakingPeerIds,
   onToggleMute,
   onToggleMic,
@@ -253,6 +255,19 @@ export function RoomHeader({
                 <MicOff className="h-3 w-3" />
               )}
               <span>{micBusy ? '开启中' : micOn ? '麦开' : '麦关'}</span>
+              {micOn && (
+                <span className="ml-0.5 flex h-2.5 items-end gap-[1.5px]" aria-hidden="true">
+                  {[12, 32, 56, 80].map((th, i) => (
+                    <span
+                      key={th}
+                      style={{ height: `${35 + i * 20}%` }}
+                      className={`w-[2px] rounded-full transition-colors ${
+                        micLevel >= th ? 'bg-emerald-300' : 'bg-emerald-950/80'
+                      }`}
+                    />
+                  ))}
+                </span>
+              )}
             </button>
           </div>
         </div>
